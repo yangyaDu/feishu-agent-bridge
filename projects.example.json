@@ -1,0 +1,9 @@
+{
+  "default": "backend-framework",
+  "projects": {
+    "backend-framework": {
+      "path": "/Users/a123456/WorkBuddy/spaces/2026_11_19_22-44-05/backend-framework",
+      "description": "后端框架主仓库"
+    }
+  }
+}

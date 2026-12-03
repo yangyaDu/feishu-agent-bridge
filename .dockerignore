@@ -1,0 +1,12 @@
+node_modules
+.git
+.github
+.husky
+data
+*.log
+.env
+.env.*
+!.env.example
+.env.keys
+projects.json
+.DS_Store
