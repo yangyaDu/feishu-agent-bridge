@@ -1,6 +1,6 @@
 import type { ExecutionMode } from '../config'
 
-export interface AgentUsage {
+export type AgentUsage = {
   inputTokens?: number
   outputTokens?: number
   thinkingTokens?: number
@@ -14,9 +14,10 @@ export type AgentEvent =
   | { type: 'done'; finalText: string; durationSeconds?: number; usage?: AgentUsage }
   | { type: 'error'; message: string }
 
-export interface AgentRunOptions {
+export type AgentRunOptions = {
   prompt: string
   cwd: string
+  addDirs?: string[]
   sessionId?: string
   mode: ExecutionMode
   timeoutMs?: number
@@ -27,7 +28,7 @@ export interface AgentRunOptions {
  * 极简 Agent Provider 接口：只负责消息中转与流式事件归一化，
  * 不介入底层 Agent 自身的 Tool Loop 与 Prompt 编排。
  */
-export interface AgentProvider {
+export type AgentProvider = {
   readonly name: string
   run(options: AgentRunOptions): AsyncIterable<AgentEvent>
 }

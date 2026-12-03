@@ -4,7 +4,7 @@ import { promisify } from 'node:util'
 const execFileAsync = promisify(execFile)
 const GIT_TIMEOUT_MS = 2_000
 
-export interface GitWorkspaceSummary {
+export type GitWorkspaceSummary = {
   branch: string
   statusLines: string[]
   diffStat: string
@@ -24,12 +24,21 @@ async function runGit(cwd: string, args: string[]): Promise<string | null> {
 }
 
 /**
- * 读取指定目录的 Git 分支与未提交变更摘要；非 Git 目录时返回 null。
+ * 仅读取指定目录的当前 Git 分支名；非 Git 目录时返回 null。
  */
-export async function getGitWorkspaceSummary(cwd: string): Promise<GitWorkspaceSummary | null> {
+export async function getGitBranch(cwd: string): Promise<string | null> {
   const branch =
     (await runGit(cwd, ['rev-parse', '--abbrev-ref', 'HEAD'])) ??
     (await runGit(cwd, ['symbolic-ref', '--short', 'HEAD']))
+  if (branch === null) return null
+  return branch || 'HEAD'
+}
+
+/**
+ * 读取指定目录的 Git 分支与未提交变更摘要；非 Git 目录时返回 null。
+ */
+export async function getGitWorkspaceSummary(cwd: string): Promise<GitWorkspaceSummary | null> {
+  const branch = await getGitBranch(cwd)
   if (branch === null) return null
 
   const [statusRaw, diffStatRaw] = await Promise.all([
@@ -43,7 +52,7 @@ export async function getGitWorkspaceSummary(cwd: string): Promise<GitWorkspaceS
     .filter(Boolean)
 
   return {
-    branch: branch || 'HEAD',
+    branch,
     statusLines,
     diffStat: diffStatRaw ?? '',
   }

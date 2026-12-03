@@ -10,7 +10,7 @@ export const COMPACT_PROMPT = [
   '3. 尚未解决的问题与下一步建议',
 ].join('\n')
 
-export interface ToolTimelineItem {
+export type ToolTimelineItem = {
   name: string
   detail?: string
   status: 'running' | 'done'
@@ -32,9 +32,9 @@ export function formatEventTimeline(items: ToolTimelineItem[], maxVisible = 8): 
     return `- ${icon} \`${item.name}\`${detail}${duration}`
   })
   if (hiddenCount > 0) {
-    lines.unshift(`- … 前置已完成 ${hiddenCount} 个工具事件`)
+    lines.unshift(`- … 前置已完成 ${hiddenCount} 步`)
   }
-  return `**📡 事件流（共 ${items.length} 步）**\n${lines.join('\n')}`
+  return `**💭 执行过程（共 ${items.length} 步）**\n${lines.join('\n')}`
 }
 
 export function formatUsageFooter(params: {
@@ -43,6 +43,7 @@ export function formatUsageFooter(params: {
   projectPath: string
   mode: ExecutionMode
   sessionId?: string | null
+  stepCount?: number
   durationSeconds?: number
   usage?: AgentUsage
   traceId?: string
@@ -54,6 +55,9 @@ export function formatUsageFooter(params: {
   ]
   if (params.sessionId) {
     parts.push(`会话: ${params.sessionId.slice(0, 8)}`)
+  }
+  if (typeof params.stepCount === 'number' && params.stepCount > 0) {
+    parts.push(`步骤: ${params.stepCount} 步`)
   }
   if (typeof params.durationSeconds === 'number') {
     parts.push(`耗时: ${params.durationSeconds.toFixed(1)}s`)

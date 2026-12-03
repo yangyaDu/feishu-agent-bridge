@@ -1,4 +1,3 @@
-import { once } from 'es-toolkit'
 import { existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 
@@ -30,7 +29,10 @@ export function acquireSingleInstanceLock(lockFilePath: string): () => void {
 
   writeFileSync(lockFilePath, `${process.pid}\n`, 'utf-8')
 
-  return once(() => {
+  let released = false
+  return () => {
+    if (released) return
+    released = true
     try {
       if (existsSync(lockFilePath)) {
         const currentPid = Number.parseInt(readFileSync(lockFilePath, 'utf-8').trim(), 10)
@@ -41,5 +43,5 @@ export function acquireSingleInstanceLock(lockFilePath: string): () => void {
     } catch {
       // 忽略清理锁文件时的非致命异常
     }
-  })
+  }
 }

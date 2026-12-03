@@ -1,10 +1,11 @@
-import { loadConfig } from './config'
-import { AgentRegistry } from './agent/registry'
 import { AgyProvider } from './agent/providers/agy'
+import { AgentRegistry } from './agent/registry'
+import { loadConfig } from './config'
 import { FeishuBridgeClient } from './feishu/client'
 import { MessageRouter } from './router'
 import { SessionStore } from './session/store'
 import { acquireSingleInstanceLock } from './utils/lock'
+import { logger } from './utils/logger'
 
 function main(): void {
   const config = loadConfig()
@@ -16,6 +17,8 @@ function main(): void {
     new AgyProvider({
       bin: config.agyBin,
       sandbox: config.agySandbox,
+      executeMode: config.agyExecuteMode,
+      skipPermissions: config.agySkipPermissions,
     })
   )
 
@@ -25,16 +28,9 @@ function main(): void {
     )
   }
 
-  const routerHolder: { current?: MessageRouter } = {}
   const feishu = new FeishuBridgeClient({
     appId: config.feishuAppId,
     appSecret: config.feishuAppSecret,
-    onMessage: (msg) => {
-      if (!routerHolder.current) {
-        throw new Error('MessageRouter 尚未初始化完成')
-      }
-      return routerHolder.current.handleMessage(msg)
-    },
   })
 
   const router = new MessageRouter({
@@ -43,10 +39,9 @@ function main(): void {
     registry,
     feishu,
   })
-  routerHolder.current = router
 
   const shutdown = (signal: string) => {
-    console.log(`\n[Bridge] 收到 ${signal}，正在安全关闭...`)
+    logger.info(`[Bridge] 收到 ${signal}，正在安全关闭...`)
     router.abortAll()
     store.close()
     releaseLock()
@@ -56,10 +51,10 @@ function main(): void {
   process.on('SIGINT', () => shutdown('SIGINT'))
   process.on('SIGTERM', () => shutdown('SIGTERM'))
 
-  console.log(
+  logger.info(
     `[Bridge] 启动成功 | 默认引擎=${config.defaultProvider} | 默认项目=${config.projectsConfig.defaultProjectKey} | 模式=${config.defaultMode} | 白名单人数=${config.allowedOpenIds.size}`
   )
-  feishu.start()
+  feishu.start((msg) => router.handleMessage(msg))
 }
 
 main()

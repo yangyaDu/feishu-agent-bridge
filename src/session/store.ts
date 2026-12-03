@@ -1,14 +1,9 @@
 import { Database } from 'bun:sqlite'
-import { eq, lt, sql } from 'drizzle-orm'
-import { drizzle, type BunSQLiteDatabase } from 'drizzle-orm/bun-sqlite'
-import { migrate } from 'drizzle-orm/bun-sqlite/migrator'
 import { mkdirSync } from 'node:fs'
-import { dirname, resolve } from 'node:path'
+import { dirname } from 'node:path'
 import type { ExecutionMode } from '../config'
-import * as schema from '../db/schema'
-import { processedEvents, sessions } from '../db/schema'
 
-export interface SessionRecord {
+export type SessionRecord = {
   sessionKey: string
   provider: string
   externalSessionId: string | null
@@ -20,33 +15,80 @@ export interface SessionRecord {
   updatedAt: number
 }
 
+type SessionRow = {
+  session_key: string
+  provider: string
+  external_session_id: string | null
+  project_key: string
+  mode: string
+  turn_count: number
+  pending_summary: string | null
+  created_at: number
+  updated_at: number
+}
+
 const EVENT_RETENTION_MS = 7 * 24 * 60 * 60 * 1000
-const MIGRATIONS_FOLDER = resolve(import.meta.dir, '../../drizzle')
+
+const INIT_SQL = `
+CREATE TABLE IF NOT EXISTS sessions (
+  session_key TEXT PRIMARY KEY NOT NULL,
+  provider TEXT NOT NULL,
+  external_session_id TEXT,
+  project_key TEXT NOT NULL,
+  mode TEXT NOT NULL,
+  turn_count INTEGER NOT NULL DEFAULT 0,
+  pending_summary TEXT,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS processed_events (
+  event_id TEXT PRIMARY KEY NOT NULL,
+  created_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_processed_events_created_at
+  ON processed_events (created_at);
+`
 
 export class SessionStore {
-  private readonly sqlite: Database
-  private readonly db: BunSQLiteDatabase<typeof schema>
+  private readonly db: Database
 
   constructor(dbPath: string) {
     if (dbPath !== ':memory:') {
       mkdirSync(dirname(dbPath), { recursive: true })
     }
-    this.sqlite = new Database(dbPath)
-    this.db = drizzle(this.sqlite, { schema })
-    this.db.run(sql`PRAGMA journal_mode = WAL`)
-    migrate(this.db, { migrationsFolder: MIGRATIONS_FOLDER })
+    this.db = new Database(dbPath)
+    this.db.run('PRAGMA journal_mode = WAL')
+    this.db.run(INIT_SQL)
   }
 
-  private normalizeRow(row: typeof sessions.$inferSelect): SessionRecord {
+  private mapRow(row: SessionRow): SessionRecord {
     return {
-      ...row,
+      sessionKey: row.session_key,
+      provider: row.provider,
+      externalSessionId: row.external_session_id,
+      projectKey: row.project_key,
       mode: row.mode === 'execute' ? 'execute' : 'plan',
+      turnCount: row.turn_count,
+      pendingSummary: row.pending_summary,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
     }
   }
 
+  private updateFields(sessionKey: string, fields: Record<string, string | number | null>): void {
+    const entries = Object.entries({ ...fields, updated_at: Date.now() })
+    const setClause = entries.map(([col]) => `${col} = ?`).join(', ')
+    const values = entries.map(([, val]) => val)
+    this.db.run(`UPDATE sessions SET ${setClause} WHERE session_key = ?`, [...values, sessionKey])
+  }
+
   getSession(sessionKey: string): SessionRecord | null {
-    const row = this.db.select().from(sessions).where(eq(sessions.sessionKey, sessionKey)).get()
-    return row ? this.normalizeRow(row) : null
+    const row = this.db
+      .query<SessionRow, [string]>('SELECT * FROM sessions WHERE session_key = ?')
+      .get(sessionKey)
+    return row ? this.mapRow(row) : null
   }
 
   getOrCreateSession(
@@ -69,86 +111,71 @@ export class SessionStore {
       updatedAt: now,
     }
 
-    this.db.insert(sessions).values(record).run()
+    this.db.run(
+      `INSERT INTO sessions (
+        session_key, provider, external_session_id, project_key,
+        mode, turn_count, pending_summary, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        record.sessionKey,
+        record.provider,
+        record.externalSessionId,
+        record.projectKey,
+        record.mode,
+        record.turnCount,
+        record.pendingSummary,
+        record.createdAt,
+        record.updatedAt,
+      ]
+    )
     return record
   }
 
   updateExternalSessionId(sessionKey: string, externalSessionId: string): void {
-    this.db
-      .update(sessions)
-      .set({ externalSessionId, updatedAt: Date.now() })
-      .where(eq(sessions.sessionKey, sessionKey))
-      .run()
+    this.updateFields(sessionKey, { external_session_id: externalSessionId })
   }
 
   incrementTurn(sessionKey: string): void {
-    this.db
-      .update(sessions)
-      .set({
-        turnCount: sql`${sessions.turnCount} + 1`,
-        updatedAt: Date.now(),
-      })
-      .where(eq(sessions.sessionKey, sessionKey))
-      .run()
+    this.db.run(
+      'UPDATE sessions SET turn_count = turn_count + 1, updated_at = ? WHERE session_key = ?',
+      [Date.now(), sessionKey]
+    )
   }
 
   resetSession(sessionKey: string, pendingSummary: string | null = null): void {
-    this.db
-      .update(sessions)
-      .set({
-        externalSessionId: null,
-        turnCount: 0,
-        pendingSummary,
-        updatedAt: Date.now(),
-      })
-      .where(eq(sessions.sessionKey, sessionKey))
-      .run()
+    this.updateFields(sessionKey, {
+      external_session_id: null,
+      turn_count: 0,
+      pending_summary: pendingSummary,
+    })
   }
 
   clearPendingSummary(sessionKey: string): void {
-    this.db
-      .update(sessions)
-      .set({ pendingSummary: null, updatedAt: Date.now() })
-      .where(eq(sessions.sessionKey, sessionKey))
-      .run()
+    this.updateFields(sessionKey, { pending_summary: null })
   }
 
   setProject(sessionKey: string, projectKey: string): void {
     // 切换项目目录时自动清空底层会话与摘要，避免跨仓库上下文污染
-    this.db
-      .update(sessions)
-      .set({
-        projectKey,
-        externalSessionId: null,
-        turnCount: 0,
-        pendingSummary: null,
-        updatedAt: Date.now(),
-      })
-      .where(eq(sessions.sessionKey, sessionKey))
-      .run()
+    this.updateFields(sessionKey, {
+      project_key: projectKey,
+      external_session_id: null,
+      turn_count: 0,
+      pending_summary: null,
+    })
   }
 
   setMode(sessionKey: string, mode: ExecutionMode): void {
-    this.db
-      .update(sessions)
-      .set({ mode, updatedAt: Date.now() })
-      .where(eq(sessions.sessionKey, sessionKey))
-      .run()
+    this.updateFields(sessionKey, { mode })
   }
 
   setProvider(sessionKey: string, provider: string): void {
     // 切换底层引擎时自动清空旧引擎的会话 ID 与摘要
-    this.db
-      .update(sessions)
-      .set({
-        provider,
-        externalSessionId: null,
-        turnCount: 0,
-        pendingSummary: null,
-        updatedAt: Date.now(),
-      })
-      .where(eq(sessions.sessionKey, sessionKey))
-      .run()
+    this.updateFields(sessionKey, {
+      provider,
+      external_session_id: null,
+      turn_count: 0,
+      pending_summary: null,
+    })
   }
 
   /**
@@ -157,24 +184,20 @@ export class SessionStore {
   markEventProcessed(eventId: string): boolean {
     const now = Date.now()
     const inserted = this.db
-      .insert(processedEvents)
-      .values({ eventId, createdAt: now })
-      .onConflictDoNothing()
-      .returning({ eventId: processedEvents.eventId })
-      .get()
+      .query<{ event_id: string }, [string, number]>(
+        'INSERT OR IGNORE INTO processed_events (event_id, created_at) VALUES (?, ?) RETURNING event_id'
+      )
+      .get(eventId, now)
 
     if (inserted) {
       // 顺手清理超过 7 天的去重记录
-      this.db
-        .delete(processedEvents)
-        .where(lt(processedEvents.createdAt, now - EVENT_RETENTION_MS))
-        .run()
+      this.db.run('DELETE FROM processed_events WHERE created_at < ?', [now - EVENT_RETENTION_MS])
       return true
     }
     return false
   }
 
   close(): void {
-    this.sqlite.close()
+    this.db.close()
   }
 }

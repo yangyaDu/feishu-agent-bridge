@@ -1,10 +1,6 @@
-import { isUndefined, mapValues, omit, omitBy } from 'es-toolkit'
-import { appendFileSync, existsSync, mkdirSync, renameSync, statSync } from 'node:fs'
-import { dirname } from 'node:path'
-
 export type LogLevel = 'debug' | 'info' | 'warn' | 'error'
 
-export interface LogContext {
+export type LogContext = {
   traceId?: string
   sessionKey?: string
   eventId?: string
@@ -19,8 +15,6 @@ const LEVEL_PRIORITY: Record<LogLevel, number> = {
   error: 40,
 }
 
-const DEFAULT_MAX_BYTES = 10 * 1024 * 1024
-
 function parseLevel(raw: string | undefined): LogLevel {
   const normalized = raw?.trim().toLowerCase()
   if (
@@ -34,62 +28,37 @@ function parseLevel(raw: string | undefined): LogLevel {
   return 'info'
 }
 
-function serializeError(err: unknown): Record<string, unknown> {
-  if (err instanceof Error) {
-    return {
-      name: err.name,
-      message: err.message,
-      stack: err.stack,
-    }
-  }
-  return { value: String(err) }
-}
-
-function normalizeContext(context: LogContext): Record<string, unknown> {
-  return mapValues(omitBy(context, isUndefined), (value) =>
-    value instanceof Error ? serializeError(value) : value
-  )
-}
-
-function formatConsoleLine(
-  timestamp: string,
-  level: LogLevel,
-  message: string,
-  context: LogContext
-): string {
+function formatConsoleLine(level: LogLevel, message: string, context: LogContext): string {
   const tagParts: string[] = []
   if (context.traceId) tagParts.push(`trace=${context.traceId}`)
   if (context.sessionKey) tagParts.push(`session=${context.sessionKey}`)
 
-  const rest = normalizeContext(omit(context, ['traceId', 'sessionKey']))
+  const rest: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(context)) {
+    if (key === 'traceId' || key === 'sessionKey' || value === undefined) continue
+    rest[key] =
+      value instanceof Error
+        ? { name: value.name, message: value.message, stack: value.stack }
+        : value
+  }
+
   const tag = tagParts.length > 0 ? ` [${tagParts.join(' ')}]` : ''
   const extra = Object.keys(rest).length > 0 ? ` ${JSON.stringify(rest)}` : ''
-  return `${timestamp} [${level.toUpperCase()}]${tag} ${message}${extra}`
+  return `${new Date().toISOString()} [${level.toUpperCase()}]${tag} ${message}${extra}`
 }
 
 export class Logger {
   private readonly level: LogLevel
-  private readonly logFilePath: string | null
   private readonly baseContext: LogContext
-  private dirReady = false
 
-  constructor(options?: { level?: LogLevel; logFilePath?: string | null; context?: LogContext }) {
+  constructor(options?: { level?: LogLevel; context?: LogContext }) {
     this.level = options?.level ?? parseLevel(process.env.LOG_LEVEL)
-    const envFile = process.env.LOG_FILE?.trim()
-    if (options?.logFilePath !== undefined) {
-      this.logFilePath = options.logFilePath
-    } else if (envFile === 'none' || envFile === 'false') {
-      this.logFilePath = null
-    } else {
-      this.logFilePath = envFile || './data/bridge.log'
-    }
     this.baseContext = options?.context ?? {}
   }
 
   child(context: LogContext): Logger {
     return new Logger({
       level: this.level,
-      logFilePath: this.logFilePath,
       context: { ...this.baseContext, ...context },
     })
   }
@@ -113,49 +82,13 @@ export class Logger {
   private write(level: LogLevel, message: string, context?: LogContext): void {
     if (LEVEL_PRIORITY[level] < LEVEL_PRIORITY[this.level]) return
 
-    const merged: LogContext = { ...this.baseContext, ...context }
-    const timestamp = new Date().toISOString()
-    const line = formatConsoleLine(timestamp, level, message, merged)
-
+    const line = formatConsoleLine(level, message, { ...this.baseContext, ...context })
     if (level === 'error') {
       console.error(line)
     } else if (level === 'warn') {
       console.warn(line)
     } else {
       console.log(line)
-    }
-
-    this.appendToFile(timestamp, level, message, merged)
-  }
-
-  private appendToFile(
-    timestamp: string,
-    level: LogLevel,
-    message: string,
-    context: LogContext
-  ): void {
-    if (!this.logFilePath) return
-
-    try {
-      if (!this.dirReady) {
-        mkdirSync(dirname(this.logFilePath), { recursive: true })
-        this.dirReady = true
-      }
-
-      if (existsSync(this.logFilePath) && statSync(this.logFilePath).size >= DEFAULT_MAX_BYTES) {
-        renameSync(this.logFilePath, `${this.logFilePath}.1`)
-      }
-
-      const payload = {
-        ts: timestamp,
-        level,
-        msg: message,
-        ...normalizeContext(context),
-      }
-
-      appendFileSync(this.logFilePath, `${JSON.stringify(payload)}\n`, 'utf-8')
-    } catch {
-      // 日志落盘失败不应影响主业务流程
     }
   }
 }

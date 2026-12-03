@@ -2,25 +2,28 @@ import { existsSync, readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 
 export type ExecutionMode = 'plan' | 'execute'
+export type AgyExecuteMode = 'accept-edits' | 'auto'
 
-export interface ProjectEntry {
+export type ProjectEntry = {
   key: string
   path: string
   description: string
 }
 
-export interface ProjectsConfig {
+export type ProjectsConfig = {
   defaultProjectKey: string
   projects: Map<string, ProjectEntry>
 }
 
-export interface AppConfig {
+export type AppConfig = {
   feishuAppId: string
   feishuAppSecret: string
   allowedOpenIds: Set<string>
   defaultProvider: string
   defaultMode: ExecutionMode
   agySandbox: boolean
+  agyExecuteMode: AgyExecuteMode
+  agySkipPermissions: boolean
   agyBin: string
   agentTimeoutMs: number
   messageMaxAgeMs: number
@@ -43,6 +46,10 @@ function parsePositiveInt(value: string | undefined, fallback: number): number {
 
 function parseMode(value: string | undefined): ExecutionMode {
   return value?.trim().toLowerCase() === 'execute' ? 'execute' : 'plan'
+}
+
+function parseAgyExecuteMode(value: string | undefined): AgyExecuteMode {
+  return value?.trim().toLowerCase() === 'accept-edits' ? 'accept-edits' : 'auto'
 }
 
 export function loadProjectsConfig(filePath: string): ProjectsConfig {
@@ -112,6 +119,8 @@ export function loadConfig(): AppConfig {
     defaultProvider: process.env.DEFAULT_PROVIDER?.trim() || 'agy',
     defaultMode: parseMode(process.env.DEFAULT_MODE),
     agySandbox: parseBoolean(process.env.AGY_SANDBOX, true),
+    agyExecuteMode: parseAgyExecuteMode(process.env.AGY_EXECUTE_MODE),
+    agySkipPermissions: parseBoolean(process.env.AGY_SKIP_PERMISSIONS, false),
     agyBin: process.env.AGY_BIN?.trim() || 'agy',
     agentTimeoutMs: parsePositiveInt(process.env.AGENT_TIMEOUT_MS, 600_000),
     messageMaxAgeMs: parsePositiveInt(process.env.MESSAGE_MAX_AGE_MS, 300_000),

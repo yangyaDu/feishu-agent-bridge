@@ -1,45 +1,53 @@
 import { spawn } from 'node:child_process'
 import { createInterface } from 'node:readline'
+import type { AgyExecuteMode } from '../../config'
 import type { AgentEvent, AgentProvider, AgentRunOptions } from '../types'
 
-export interface AgyProviderConfig {
+export type AgyProviderConfig = {
   bin?: string
   sandbox?: boolean
+  executeMode?: AgyExecuteMode
+  skipPermissions?: boolean
 }
 
-interface RawAgyEvent {
+type RawAgyToolInfo = {
+  name?: string
+  parameters?: Record<string, unknown>
+}
+
+type RawAgyStepUpdate = {
+  conversation_id?: string
+  state?: string
+  step_type?: string
+  text_delta?: string
+  tool_name?: string
+  tool_info?: RawAgyToolInfo
+}
+
+type RawAgyUsage = {
+  input_tokens?: number
+  output_tokens?: number
+  thinking_tokens?: number
+  total_tokens?: number
+}
+
+type RawAgyResult = {
+  conversation_id?: string
+  status?: string
+  response?: string
+  error?: string
+  duration_seconds?: number
+  usage?: RawAgyUsage
+}
+
+type RawAgyEvent = {
   event?: string
   conversation_id?: string
-  step_update?: {
-    conversation_id?: string
-    state?: string
-    step_type?: string
-    text_delta?: string
-    tool_name?: string
-    tool_info?: {
-      name?: string
-      parameters?: Record<string, unknown>
-    }
-  }
-  result?: {
-    conversation_id?: string
-    status?: string
-    response?: string
-    error?: string
-    duration_seconds?: number
-    usage?: {
-      input_tokens?: number
-      output_tokens?: number
-      thinking_tokens?: number
-      total_tokens?: number
-    }
-  }
+  step_update?: RawAgyStepUpdate
+  result?: RawAgyResult
 }
 
-function summarizeToolDetail(
-  toolName: string,
-  params?: Record<string, unknown>
-): string | undefined {
+function summarizeToolDetail(params?: Record<string, unknown>): string | undefined {
   if (!params) return undefined
   const command = params.CommandLine ?? params.command
   if (typeof command === 'string' && command.trim()) {
@@ -53,7 +61,7 @@ function summarizeToolDetail(
   if (typeof query === 'string' && query.trim()) {
     return query.length > 60 ? `${query.slice(0, 57)}...` : query
   }
-  return toolName ? undefined : undefined
+  return undefined
 }
 
 /**
@@ -88,7 +96,7 @@ export function parseAgyStreamLine(line: string): AgentEvent[] {
     } else if (step.step_type === 'tool') {
       const name = step.tool_name || step.tool_info?.name || 'tool'
       const status = step.state === 'DONE' ? 'done' : 'running'
-      const detail = summarizeToolDetail(name, step.tool_info?.parameters)
+      const detail = summarizeToolDetail(step.tool_info?.parameters)
       events.push({ type: 'tool', name, status, detail })
     }
     return events
@@ -146,34 +154,62 @@ function killProcessGroup(pid: number | undefined): void {
   }, 3000).unref?.()
 }
 
+export function buildAgyArgs(
+  options: Pick<AgentRunOptions, 'prompt' | 'sessionId' | 'mode' | 'timeoutMs' | 'addDirs'>,
+  config: { sandbox: boolean; executeMode: AgyExecuteMode; skipPermissions: boolean }
+): string[] {
+  const args = ['-p', options.prompt, '--output-format', 'stream-json']
+
+  if (options.sessionId) {
+    args.push('--conversation', options.sessionId)
+  }
+
+  if (options.addDirs) {
+    for (const dir of options.addDirs) {
+      args.push('--add-dir', dir)
+    }
+  }
+
+  if (options.mode === 'plan') {
+    args.push('--mode', 'plan')
+  } else {
+    args.push('--mode', config.executeMode)
+    if (config.skipPermissions) {
+      args.push('--dangerously-skip-permissions')
+    }
+  }
+
+  if (config.sandbox) {
+    args.push('--sandbox')
+  }
+
+  if (options.timeoutMs && options.timeoutMs > 0) {
+    args.push('--print-timeout', `${Math.ceil(options.timeoutMs / 1000)}s`)
+  }
+
+  return args
+}
+
 export class AgyProvider implements AgentProvider {
   readonly name = 'agy'
   private readonly bin: string
   private readonly sandbox: boolean
+  private readonly executeMode: AgyExecuteMode
+  private readonly skipPermissions: boolean
 
   constructor(config: AgyProviderConfig = {}) {
     this.bin = config.bin ?? 'agy'
     this.sandbox = config.sandbox ?? true
+    this.executeMode = config.executeMode ?? 'auto'
+    this.skipPermissions = config.skipPermissions ?? false
   }
 
   async *run(options: AgentRunOptions): AsyncIterable<AgentEvent> {
-    const args = ['-p', options.prompt, '--output-format', 'stream-json']
-
-    if (options.sessionId) {
-      args.push('--conversation', options.sessionId)
-    }
-
-    if (options.mode === 'plan') {
-      args.push('--mode', 'plan')
-    }
-
-    if (this.sandbox) {
-      args.push('--sandbox')
-    }
-
-    if (options.timeoutMs && options.timeoutMs > 0) {
-      args.push('--print-timeout', `${Math.ceil(options.timeoutMs / 1000)}s`)
-    }
+    const args = buildAgyArgs(options, {
+      sandbox: this.sandbox,
+      executeMode: this.executeMode,
+      skipPermissions: this.skipPermissions,
+    })
 
     const child = spawn(this.bin, args, {
       cwd: options.cwd,

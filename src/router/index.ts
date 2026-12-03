@@ -1,16 +1,22 @@
 import type { AgentRegistry } from '../agent/registry'
 import type { AppConfig } from '../config'
-import type { FeishuBridgeClient, IncomingFeishuMessage } from '../feishu/client'
+import type { FeishuAttachment, FeishuBridgeClient, IncomingFeishuMessage } from '../feishu/client'
 import type { StreamingCardSession } from '../feishu/streaming-card'
 import type { SessionStore } from '../session/store'
+import { logger } from '../utils/logger'
 import { handleRouterCommand } from './commands'
 import { buildSessionKey } from './formatters'
 import { runCompactTask, runPromptTask } from './runner'
 
 export { buildSessionKey }
 
-export interface BridgeFeishuAdapter {
+export type BridgeFeishuAdapter = {
   replyText(messageId: string, text: string): Promise<void>
+  downloadAttachment?(
+    messageId: string,
+    attachment: FeishuAttachment,
+    targetDir: string
+  ): Promise<string>
   createStreamingCard(options: {
     chatId: string
     replyToMessageId?: string
@@ -19,98 +25,117 @@ export interface BridgeFeishuAdapter {
   }): Pick<StreamingCardSession, 'start' | 'update' | 'finish'>
 }
 
-export interface MessageRouterDeps {
+export type MessageRouterDeps = {
   config: AppConfig
   store: SessionStore
   registry: AgentRegistry
   feishu: BridgeFeishuAdapter | FeishuBridgeClient
 }
 
-export class MessageRouter {
-  private readonly config: AppConfig
-  private readonly store: SessionStore
-  private readonly registry: AgentRegistry
-  private readonly feishu: BridgeFeishuAdapter
+export type RouterContext = {
+  config: AppConfig
+  store: SessionStore
+  registry: AgentRegistry
+  feishu: BridgeFeishuAdapter
+  activeControllers: Map<string, AbortController>
+  queuedTasksCount: Map<string, number>
+  enqueueCompact: (sessionKey: string, msg: IncomingFeishuMessage) => void
+}
 
+export class MessageRouter {
+  private readonly ctx: RouterContext
   private readonly sessionQueues = new Map<string, Promise<void>>()
-  private readonly activeControllers = new Map<string, AbortController>()
-  private readonly queuedTasksCount = new Map<string, number>()
 
   constructor(deps: MessageRouterDeps) {
-    this.config = deps.config
-    this.store = deps.store
-    this.registry = deps.registry
-    this.feishu = deps.feishu
+    this.ctx = {
+      config: deps.config,
+      store: deps.store,
+      registry: deps.registry,
+      feishu: deps.feishu,
+      activeControllers: new Map(),
+      queuedTasksCount: new Map(),
+      enqueueCompact: (key, message) =>
+        this.enqueueTask(key, message, () => runCompactTask(this.ctx, key, message)),
+    }
   }
 
   async handleMessage(msg: IncomingFeishuMessage): Promise<void> {
-    if (!this.store.markEventProcessed(msg.eventId)) {
+    if (!this.ctx.store.markEventProcessed(msg.eventId)) {
       return
     }
 
     if (
-      this.config.allowedOpenIds.size === 0 ||
-      !this.config.allowedOpenIds.has(msg.senderOpenId)
+      this.ctx.config.allowedOpenIds.size === 0 ||
+      !this.ctx.config.allowedOpenIds.has(msg.senderOpenId)
     ) {
       const openIdHint = msg.senderOpenId || '（未获取到 open_id）'
-      await this.feishu.replyText(
+      await this.ctx.feishu.replyText(
         msg.messageId,
         `无权操作本地 Agent。\n你的 open_id 为：${openIdHint}\n请将该 open_id 填入桥接服务 .env 的 ALLOWED_OPEN_IDS 后重启服务。`
       )
       return
     }
 
-    if (Date.now() - msg.createTimeMs > this.config.messageMaxAgeMs) {
-      await this.feishu.replyText(msg.messageId, '指令已过期，未执行。')
+    if (Date.now() - msg.createTimeMs > this.ctx.config.messageMaxAgeMs) {
+      await this.ctx.feishu.replyText(msg.messageId, '指令已过期，未执行。')
       return
     }
 
     const sessionKey = buildSessionKey(msg)
-    const session = this.store.getOrCreateSession(sessionKey, {
-      provider: this.config.defaultProvider,
-      projectKey: this.config.projectsConfig.defaultProjectKey,
-      mode: this.config.defaultMode,
+    const session = this.ctx.store.getOrCreateSession(sessionKey, {
+      provider: this.ctx.config.defaultProvider,
+      projectKey: this.ctx.config.projectsConfig.defaultProjectKey,
+      mode: this.ctx.config.defaultMode,
     })
 
     const text = msg.text.trim()
-    if (!text) return
+    if (!text && !msg.attachments?.length) return
 
     if (text.startsWith('/')) {
-      const handled = await handleRouterCommand(
-        {
-          config: this.config,
-          store: this.store,
-          registry: this.registry,
-          feishu: this.feishu,
-          activeControllers: this.activeControllers,
-          queuedTasksCount: this.queuedTasksCount,
-          enqueueCompact: (key, message) =>
-            this.enqueueTask(key, () => this.runCompact(key, message)),
-        },
-        msg,
-        session,
-        text
-      )
-      if (handled) return
+      await handleRouterCommand(this.ctx, msg, session, text)
+      return
     }
 
-    this.enqueueTask(sessionKey, () => this.runPrompt(sessionKey, msg))
+    this.enqueueTask(sessionKey, msg, () => runPromptTask(this.ctx, sessionKey, msg))
   }
 
-  private enqueueTask(sessionKey: string, task: () => Promise<void>): void {
+  private enqueueTask(
+    sessionKey: string,
+    msg: IncomingFeishuMessage,
+    task: () => Promise<void>
+  ): void {
     const prev = this.sessionQueues.get(sessionKey) ?? Promise.resolve()
-    this.queuedTasksCount.set(sessionKey, (this.queuedTasksCount.get(sessionKey) ?? 0) + 1)
+    this.ctx.queuedTasksCount.set(sessionKey, (this.ctx.queuedTasksCount.get(sessionKey) ?? 0) + 1)
 
     const next = prev
       .catch(() => {})
       .then(async () => {
-        const remaining = (this.queuedTasksCount.get(sessionKey) ?? 1) - 1
+        const remaining = (this.ctx.queuedTasksCount.get(sessionKey) ?? 1) - 1
         if (remaining <= 0) {
-          this.queuedTasksCount.delete(sessionKey)
+          this.ctx.queuedTasksCount.delete(sessionKey)
         } else {
-          this.queuedTasksCount.set(sessionKey, remaining)
+          this.ctx.queuedTasksCount.set(sessionKey, remaining)
         }
-        await task()
+        try {
+          await task()
+        } catch (err) {
+          const errText = err instanceof Error ? err.message : String(err)
+          logger.error('[Router] 队列任务发生未捕获异常', {
+            traceId: msg.traceId,
+            sessionKey,
+            messageId: msg.messageId,
+            err,
+          })
+          await this.ctx.feishu
+            .replyText(msg.messageId, `❌ 处理消息时发生异常：${errText}`)
+            .catch((replyErr) => {
+              logger.error('[Router] 异常兜底回复失败', {
+                traceId: msg.traceId,
+                messageId: msg.messageId,
+                err: replyErr,
+              })
+            })
+        }
       })
 
     this.sessionQueues.set(sessionKey, next)
@@ -121,38 +146,10 @@ export class MessageRouter {
     })
   }
 
-  private runPrompt(sessionKey: string, msg: IncomingFeishuMessage): Promise<void> {
-    return runPromptTask(
-      {
-        config: this.config,
-        store: this.store,
-        registry: this.registry,
-        feishu: this.feishu,
-        activeControllers: this.activeControllers,
-      },
-      sessionKey,
-      msg
-    )
-  }
-
-  private runCompact(sessionKey: string, msg: IncomingFeishuMessage): Promise<void> {
-    return runCompactTask(
-      {
-        config: this.config,
-        store: this.store,
-        registry: this.registry,
-        feishu: this.feishu,
-        activeControllers: this.activeControllers,
-      },
-      sessionKey,
-      msg
-    )
-  }
-
   abortAll(): void {
-    for (const controller of this.activeControllers.values()) {
+    for (const controller of this.ctx.activeControllers.values()) {
       controller.abort()
     }
-    this.activeControllers.clear()
+    this.ctx.activeControllers.clear()
   }
 }

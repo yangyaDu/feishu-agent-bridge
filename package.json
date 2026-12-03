@@ -7,8 +7,6 @@
     "dev": "bun --watch src/index.ts",
     "start": "bun run src/index.ts",
     "start:prod": "bunx dotenvx run -f .env.prod -- bun run src/index.ts",
-    "db:generate": "bunx drizzle-kit generate",
-    "db:push": "bunx dotenvx run -- bunx drizzle-kit push",
     "deploy:local": "bash scripts/deploy.sh",
     "docker:up": "docker compose -f docker/docker-compose.yml up -d --build",
     "docker:down": "docker compose -f docker/docker-compose.yml down",
@@ -31,15 +29,12 @@
     ]
   },
   "dependencies": {
-    "@larksuiteoapi/node-sdk": "^1.59.0",
-    "drizzle-orm": "^0.45.4",
-    "es-toolkit": "^1.53.2"
+    "@larksuiteoapi/node-sdk": "^1.59.0"
   },
   "devDependencies": {
     "@dotenvx/dotenvx": "^2.38.2",
     "@eslint/js": "^10.0.1",
     "@types/bun": "latest",
-    "drizzle-kit": "^0.31.11",
     "eslint": "^10.16.0",
     "eslint-config-prettier": "^10.1.9",
     "husky": "^9.1.7",

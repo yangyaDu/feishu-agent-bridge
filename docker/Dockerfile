@@ -5,10 +5,9 @@ WORKDIR /app
 COPY package.json bun.lock ./
 RUN bun install --frozen-lockfile --production --ignore-scripts
 
-# 拷贝源码与 Drizzle 迁移文件
-COPY tsconfig.json drizzle.config.ts ./
+# 拷贝源码
+COPY tsconfig.json ./
 COPY src ./src
-COPY drizzle ./drizzle
 
 RUN mkdir -p /app/data
 

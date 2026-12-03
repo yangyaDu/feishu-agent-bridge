@@ -13,8 +13,7 @@ export function truncateByBytes(
   text: string,
   maxBytes: number
 ): { head: string; overflow: string } {
-  const encoder = new TextEncoder()
-  if (encoder.encode(text).length <= maxBytes) {
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) {
     return { head: text, overflow: '' }
   }
 
@@ -22,7 +21,7 @@ export function truncateByBytes(
   let high = text.length
   while (low < high) {
     const mid = Math.ceil((low + high) / 2)
-    if (encoder.encode(text.slice(0, mid)).length <= maxBytes) {
+    if (Buffer.byteLength(text.slice(0, mid), 'utf8') <= maxBytes) {
       low = mid
     } else {
       high = mid - 1
@@ -32,6 +31,12 @@ export function truncateByBytes(
   return {
     head: text.slice(0, low),
     overflow: text.slice(low),
+  }
+}
+
+function assertLarkOk(resp: { code?: number; msg?: string } | undefined, action: string): void {
+  if (resp && typeof resp.code === 'number' && resp.code !== 0) {
+    throw new Error(`${action} 返回错误 (code=${resp.code}, msg=${resp.msg ?? ''})`)
   }
 }
 
@@ -68,7 +73,7 @@ function buildCardJson(
   }
 }
 
-export interface StreamingCardOptions {
+export type StreamingCardOptions = {
   client: lark.Client
   chatId: string
   replyToMessageId?: string
@@ -79,7 +84,8 @@ export interface StreamingCardOptions {
 /**
  * 飞书流式卡片会话：
  * - 优先使用 CardKit JSON 2.0 streaming_mode 实现原生打字机效果；
- * - 若未开通 cardkit:card:write 权限，自动降级为普通卡片 PATCH 更新。
+ * - 若未开通 cardkit:card:write 权限，自动降级为普通卡片 PATCH 更新；
+ * - 若普通卡片发送或更新也失败，自动降级为纯文本消息兜底，保证事事有回应。
  */
 export class StreamingCardSession {
   private readonly client: lark.Client
@@ -90,7 +96,7 @@ export class StreamingCardSession {
 
   private cardId: string | null = null
   private messageId: string | null = null
-  private mode: 'cardkit' | 'patch' = 'cardkit'
+  private mode: 'cardkit' | 'patch' | 'text' = 'cardkit'
   private sequence = 0
   private pendingText: string | null = null
   private lastFlushedText = ''
@@ -117,6 +123,7 @@ export class StreamingCardSession {
           data: JSON.stringify(cardData),
         },
       })
+      assertLarkOk(created, 'cardkit.card.create')
 
       const cardId = created.data?.card_id
       if (!cardId) {
@@ -127,48 +134,54 @@ export class StreamingCardSession {
 
       this.cardId = cardId
       this.mode = 'cardkit'
-      await this.sendCardReference(cardId)
+      await this.sendInteractiveCard(JSON.stringify({ type: 'card', data: { card_id: cardId } }))
       this.log.debug('[Feishu] CardKit 流式卡片已创建', { cardId })
+      return
     } catch (err) {
       this.log.warn(
         '[Feishu] CardKit 流式卡片创建失败，将自动降级为普通卡片 PATCH（请检查是否开通 cardkit:card:write 权限）',
         { err }
       )
+      this.cardId = null
       this.mode = 'patch'
-      await this.sendLegacyCard(initialContent)
     }
-  }
 
-  private async sendCardReference(cardId: string): Promise<void> {
-    await this.sendInteractiveCard(JSON.stringify({ type: 'card', data: { card_id: cardId } }))
-  }
-
-  private async sendLegacyCard(initialContent: string): Promise<void> {
-    await this.sendInteractiveCard(JSON.stringify(buildCardJson(this.title, initialContent, false)))
+    try {
+      await this.sendInteractiveCard(
+        JSON.stringify(buildCardJson(this.title, initialContent, false))
+      )
+    } catch (err) {
+      this.log.error('[Feishu] 普通卡片发送也失败，降级为纯文本回复兜底', { err })
+      this.messageId = null
+      this.mode = 'text'
+      await this.sendTextChunks(`【${this.title}】\n${initialContent}`)
+    }
   }
 
   private async sendInteractiveCard(content: string): Promise<void> {
-    if (this.replyToMessageId) {
-      const resp = await this.client.im.v1.message.reply({
-        path: { message_id: this.replyToMessageId },
-        data: { msg_type: 'interactive', content },
-      })
-      this.messageId = resp.data?.message_id ?? null
-      return
-    }
+    const resp = this.replyToMessageId
+      ? await this.client.im.v1.message.reply({
+          path: { message_id: this.replyToMessageId },
+          data: { msg_type: 'interactive', content },
+        })
+      : await this.client.im.v1.message.create({
+          params: { receive_id_type: 'chat_id' },
+          data: { receive_id: this.chatId, msg_type: 'interactive', content },
+        })
 
-    const resp = await this.client.im.v1.message.create({
-      params: { receive_id_type: 'chat_id' },
-      data: { receive_id: this.chatId, msg_type: 'interactive', content },
-    })
-    this.messageId = resp.data?.message_id ?? null
+    assertLarkOk(resp, 'im.message.interactive')
+    const messageId = resp.data?.message_id
+    if (!messageId) {
+      throw new Error(`发送互动卡片未返回 message_id (code=${resp.code}, msg=${resp.msg ?? ''})`)
+    }
+    this.messageId = messageId
   }
 
   /**
    * 提交最新的完整文本，内部按节流间隔合并刷新。
    */
   update(fullText: string): void {
-    if (this.closed) return
+    if (this.closed || this.mode === 'text') return
     const { head, overflow } = truncateByBytes(fullText, MAX_CARD_TEXT_BYTES)
     const displayText = overflow
       ? `${head}\n\n---\n*（输出较长，完整内容将在结束后分段补发…）*`
@@ -210,7 +223,7 @@ export class StreamingCardSession {
   private async pushContent(content: string): Promise<void> {
     if (this.mode === 'cardkit' && this.cardId) {
       this.sequence += 1
-      await this.client.cardkit.v1.cardElement.content({
+      const resp = await this.client.cardkit.v1.cardElement.content({
         path: {
           card_id: this.cardId,
           element_id: CONTENT_ELEMENT_ID,
@@ -221,21 +234,27 @@ export class StreamingCardSession {
           uuid: crypto.randomUUID(),
         },
       })
+      assertLarkOk(resp, 'cardkit.cardElement.content')
       return
     }
 
-    if (this.messageId) {
-      await this.client.im.v1.message.patch({
+    if (this.mode === 'patch' && this.messageId) {
+      const resp = await this.client.im.v1.message.patch({
         path: { message_id: this.messageId },
         data: {
           content: JSON.stringify(buildCardJson(this.title, content, false)),
         },
       })
+      assertLarkOk(resp, 'im.message.patch')
+      return
     }
+
+    throw new Error(`卡片会话未处于可更新状态 (mode=${this.mode})`)
   }
 
   /**
    * 结束流式输出：刷新最终文本、关闭 streaming_mode，并把超出 30KB 预算的剩余内容分段补发。
+   * 若卡片更新失败或处于纯文本兜底模式，直接以文本消息送达最终内容。
    */
   async finish(finalText: string, footerNote?: string): Promise<void> {
     if (this.closed) return
@@ -248,19 +267,31 @@ export class StreamingCardSession {
     this.pendingText = null
 
     const body = footerNote ? `${finalText}\n\n---\n${footerNote}` : finalText
+
+    if (this.mode === 'text') {
+      await this.sendTextChunks(`【${this.title}】\n${body}`)
+      return
+    }
+
     const { head, overflow } = truncateByBytes(body, MAX_CARD_TEXT_BYTES)
     const primaryContent = overflow ? `${head}\n\n---\n*（剩余内容已续发在下方消息中）*` : head
 
+    let deliveredViaCard = false
     try {
       await this.flushChain
       await this.pushContent(primaryContent)
+      deliveredViaCard = true
     } catch (err) {
-      this.log.warn('[Feishu] 写入最终卡片内容失败', { err, mode: this.mode, cardId: this.cardId })
+      this.log.warn('[Feishu] 写入最终卡片内容失败，将降级为纯文本消息补发', {
+        err,
+        mode: this.mode,
+        cardId: this.cardId,
+      })
     } finally {
       if (this.mode === 'cardkit' && this.cardId) {
         try {
           this.sequence += 1
-          await this.client.cardkit.v1.card.settings({
+          const resp = await this.client.cardkit.v1.card.settings({
             path: { card_id: this.cardId },
             data: {
               settings: JSON.stringify({
@@ -272,22 +303,28 @@ export class StreamingCardSession {
               uuid: crypto.randomUUID(),
             },
           })
+          assertLarkOk(resp, 'cardkit.card.settings')
         } catch (err) {
           this.log.warn('[Feishu] 关闭流式模式失败', { err, cardId: this.cardId })
         }
       }
     }
 
+    if (!deliveredViaCard) {
+      await this.sendTextChunks(`【${this.title}】\n${body}`)
+      return
+    }
+
     if (overflow) {
-      await this.sendOverflowChunks(overflow)
+      await this.sendTextChunks(overflow)
     }
   }
 
-  private async sendOverflowChunks(overflow: string): Promise<void> {
-    let remaining = overflow.trim()
+  private async sendTextChunks(text: string): Promise<void> {
+    let remaining = text.trim()
     while (remaining.length > 0) {
       const { head, overflow: next } = truncateByBytes(remaining, MAX_CARD_TEXT_BYTES)
-      await this.client.im.v1.message.create({
+      const resp = await this.client.im.v1.message.create({
         params: { receive_id_type: 'chat_id' },
         data: {
           receive_id: this.chatId,
@@ -295,6 +332,7 @@ export class StreamingCardSession {
           content: JSON.stringify({ text: head }),
         },
       })
+      assertLarkOk(resp, 'im.message.create(text)')
       remaining = next.trim()
     }
   }

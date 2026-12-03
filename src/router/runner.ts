@@ -1,10 +1,9 @@
 import { existsSync } from 'node:fs'
-import type { AgentRegistry } from '../agent/registry'
+import { dirname, resolve } from 'node:path'
 import type { AgentEvent, AgentUsage } from '../agent/types'
-import type { AppConfig } from '../config'
+import type { ProjectEntry } from '../config'
 import type { IncomingFeishuMessage } from '../feishu/client'
-import type { SessionStore } from '../session/store'
-import { formatGitChangeBlock, getGitWorkspaceSummary } from '../utils/git'
+import { formatGitChangeBlock, getGitBranch, getGitWorkspaceSummary } from '../utils/git'
 import { logger } from '../utils/logger'
 import {
   COMPACT_PROMPT,
@@ -12,14 +11,26 @@ import {
   formatUsageFooter,
   type ToolTimelineItem,
 } from './formatters'
-import type { BridgeFeishuAdapter } from './index'
+import type { RouterContext } from './index'
 
-export interface RunnerContext {
-  config: AppConfig
-  store: SessionStore
-  registry: AgentRegistry
-  feishu: BridgeFeishuAdapter
-  activeControllers: Map<string, AbortController>
+async function resolveProject(
+  ctx: RouterContext,
+  projectKey: string,
+  messageId: string
+): Promise<ProjectEntry | null> {
+  const project = ctx.config.projectsConfig.projects.get(projectKey)
+  if (!project) {
+    await ctx.feishu.replyText(messageId, `项目 "${projectKey}" 不在白名单中，请使用 /use 切换。`)
+    return null
+  }
+  if (!existsSync(project.path)) {
+    await ctx.feishu.replyText(
+      messageId,
+      `项目目录不存在：${project.path}，请检查 projects.json 配置。`
+    )
+    return null
+  }
+  return project
 }
 
 function recordToolEvent(
@@ -57,28 +68,15 @@ function recordToolEvent(
 }
 
 export async function runPromptTask(
-  ctx: RunnerContext,
+  ctx: RouterContext,
   sessionKey: string,
   msg: IncomingFeishuMessage
 ): Promise<void> {
   const session = ctx.store.getSession(sessionKey)
   if (!session) return
 
-  const project = ctx.config.projectsConfig.projects.get(session.projectKey)
-  if (!project) {
-    await ctx.feishu.replyText(
-      msg.messageId,
-      `项目 "${session.projectKey}" 不在白名单中，请使用 /use 切换。`
-    )
-    return
-  }
-  if (!existsSync(project.path)) {
-    await ctx.feishu.replyText(
-      msg.messageId,
-      `项目目录不存在：${project.path}，请检查 projects.json 配置。`
-    )
-    return
-  }
+  const project = await resolveProject(ctx, session.projectKey, msg.messageId)
+  if (!project) return
 
   const log = logger.child({
     traceId: msg.traceId,
@@ -87,8 +85,8 @@ export async function runPromptTask(
     provider: session.provider,
   })
 
-  const gitBefore = await getGitWorkspaceSummary(project.path)
-  const branchLabel = gitBefore ? ` · 分支 \`${gitBefore.branch}\`` : ''
+  const branch = await getGitBranch(project.path)
+  const branchLabel = branch ? ` · 分支 \`${branch}\`` : ''
   const headerLine = `📁 **工作目录**：\`${project.path}\`${branchLabel}`
 
   const provider = ctx.registry.get(session.provider)
@@ -107,10 +105,6 @@ export async function runPromptTask(
   const controller = new AbortController()
   ctx.activeControllers.set(sessionKey, controller)
 
-  const promptToSend = session.pendingSummary
-    ? `【前序会话压缩摘要】\n${session.pendingSummary}\n\n---\n【用户新指令】\n${msg.text}`
-    : msg.text
-
   let accumulated = ''
   let latestSessionId = session.externalSessionId
   const timeline: ToolTimelineItem[] = []
@@ -120,7 +114,7 @@ export async function runPromptTask(
   let errorMessage = ''
 
   const renderStreamingBody = (): string => {
-    const sections: string[] = [headerLine, accumulated.trim() || '正在思考与分析中…']
+    const sections: string[] = [headerLine, accumulated.trim() || '💭 正在思考与分析中…']
     const timelineBlock = formatEventTimeline(timeline, 8)
     if (timelineBlock) {
       sections.push(timelineBlock)
@@ -129,18 +123,69 @@ export async function runPromptTask(
   }
 
   try {
+    let userPrompt = msg.text.trim()
+    let addDirs: string[] | undefined
+
+    if (msg.attachments?.length && ctx.feishu.downloadAttachment) {
+      const attachmentsDir =
+        ctx.config.dbPath === ':memory:'
+          ? resolve(process.cwd(), 'data/attachments')
+          : resolve(dirname(ctx.config.dbPath), 'attachments')
+
+      const downloaded: string[] = []
+      const failed: string[] = []
+
+      for (const att of msg.attachments) {
+        try {
+          const savedPath = await ctx.feishu.downloadAttachment(msg.messageId, att, attachmentsDir)
+          const label = att.type === 'image' ? '图片' : '文件'
+          downloaded.push(`- ${label}${att.fileName ? ` (${att.fileName})` : ''}: ${savedPath}`)
+        } catch (err) {
+          const reason = err instanceof Error ? err.message : String(err)
+          log.warn('[Router] 下载飞书附件失败', {
+            fileKey: att.fileKey,
+            type: att.type,
+            err,
+          })
+          failed.push(`${att.fileName || att.fileKey}: ${reason}`)
+        }
+      }
+
+      if (downloaded.length === 0 && !userPrompt) {
+        await card.finish(
+          `❌ **附件下载失败**（请检查飞书应用是否开通「获取消息中的资源文件」权限）：\n${failed.join('\n')}`
+        )
+        return
+      }
+
+      if (downloaded.length > 0) {
+        addDirs = [attachmentsDir]
+        const attachmentBlock = `【用户附带的本地文件（请使用 read_file 工具查看）】\n${downloaded.join('\n')}`
+        const baseText =
+          userPrompt || '请查看我发送的图片/文件，并结合当前项目说明主要内容或下一步建议。'
+        userPrompt = `${baseText}\n\n${attachmentBlock}`
+      }
+    }
+
+    const promptToSend = session.pendingSummary
+      ? `【前序会话压缩摘要】\n${session.pendingSummary}\n\n---\n【用户新指令】\n${userPrompt}`
+      : userPrompt
+
     for await (const ev of provider.run({
       prompt: promptToSend,
       cwd: project.path,
+      addDirs,
       sessionId: session.externalSessionId ?? undefined,
       mode: session.mode,
       timeoutMs: ctx.config.agentTimeoutMs,
       signal: controller.signal,
     })) {
       if (ev.type === 'session') {
-        latestSessionId = ev.sessionId
-        ctx.store.updateExternalSessionId(sessionKey, ev.sessionId)
-        log.info('[Router] 绑定底层会话 ID', { externalSessionId: ev.sessionId })
+        if (ev.sessionId !== latestSessionId) {
+          latestSessionId = ev.sessionId
+          ctx.store.updateExternalSessionId(sessionKey, ev.sessionId)
+          log.info('[Router] 绑定底层会话 ID', { externalSessionId: ev.sessionId })
+        }
       } else if (ev.type === 'tool') {
         log.debug('[Router] Agent 工具事件', {
           tool: ev.name,
@@ -162,7 +207,6 @@ export async function runPromptTask(
     }
 
     const gitAfter = await getGitWorkspaceSummary(project.path)
-    const timelineSummary = formatEventTimeline(timeline, 12)
     const changeSummary = formatGitChangeBlock(gitAfter)
 
     if (errorMessage) {
@@ -171,6 +215,7 @@ export async function runPromptTask(
       const statusLine = partial
         ? `${partial}\n\n❌ **执行中断**：${errorMessage}`
         : `❌ **执行失败**：${errorMessage}`
+      const timelineSummary = formatEventTimeline(timeline, 12)
       const sections = [headerLine, statusLine, timelineSummary, changeSummary].filter(Boolean)
       await card.finish(
         sections.join('\n\n---\n'),
@@ -180,6 +225,7 @@ export async function runPromptTask(
           projectPath: project.path,
           mode: session.mode,
           sessionId: latestSessionId,
+          stepCount: timeline.length,
           traceId: msg.traceId,
         })
       )
@@ -192,7 +238,7 @@ export async function runPromptTask(
     ctx.store.incrementTurn(sessionKey)
 
     const output = finalText || accumulated.trim() || '（执行完成，无文本输出）'
-    const sections = [headerLine, output, timelineSummary, changeSummary].filter(Boolean)
+    const sections = [headerLine, output, changeSummary].filter(Boolean)
     log.info('[Router] Agent 任务执行完成', {
       durationSeconds: finalDuration,
       steps: timeline.length,
@@ -207,6 +253,7 @@ export async function runPromptTask(
         projectPath: project.path,
         mode: session.mode,
         sessionId: latestSessionId,
+        stepCount: timeline.length,
         durationSeconds: finalDuration,
         usage: finalUsage,
         traceId: msg.traceId,
@@ -224,21 +271,15 @@ export async function runPromptTask(
 }
 
 export async function runCompactTask(
-  ctx: RunnerContext,
+  ctx: RouterContext,
   sessionKey: string,
   msg: IncomingFeishuMessage
 ): Promise<void> {
   const session = ctx.store.getSession(sessionKey)
   if (!session || !session.externalSessionId) return
 
-  const project = ctx.config.projectsConfig.projects.get(session.projectKey)
-  if (!project || !existsSync(project.path)) {
-    await ctx.feishu.replyText(
-      msg.messageId,
-      `项目目录不可用：${project?.path ?? session.projectKey}`
-    )
-    return
-  }
+  const project = await resolveProject(ctx, session.projectKey, msg.messageId)
+  if (!project) return
 
   const provider = ctx.registry.get(session.provider)
   const card = ctx.feishu.createStreamingCard({

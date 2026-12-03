@@ -1,10 +1,11 @@
+import type * as lark from '@larksuiteoapi/node-sdk'
 import { describe, expect, test } from 'bun:test'
-import { parseAgyStreamLine } from '../src/agent/providers/agy'
+import { buildAgyArgs, parseAgyStreamLine } from '../src/agent/providers/agy'
 import { AgentRegistry } from '../src/agent/registry'
 import type { AgentEvent, AgentProvider, AgentRunOptions } from '../src/agent/types'
 import type { AppConfig } from '../src/config'
-import { extractFeishuText } from '../src/feishu/client'
-import { truncateByBytes } from '../src/feishu/streaming-card'
+import { extractFeishuPayload, extractFeishuText } from '../src/feishu/client'
+import { StreamingCardSession, truncateByBytes } from '../src/feishu/streaming-card'
 import { MessageRouter, type BridgeFeishuAdapter, buildSessionKey } from '../src/router'
 import { SessionStore } from '../src/session/store'
 
@@ -42,6 +43,50 @@ describe('parseAgyStreamLine', () => {
       parseAgyStreamLine('{"event":"result","result":{"status":"ERROR","error":"boom"}}')
     ).toEqual([{ type: 'error', message: 'boom' }])
   })
+
+  test('builds distinct CLI args for plan vs execute modes', () => {
+    expect(
+      buildAgyArgs(
+        { prompt: 'hi', mode: 'plan' },
+        { sandbox: true, executeMode: 'auto', skipPermissions: true }
+      )
+    ).toEqual(['-p', 'hi', '--output-format', 'stream-json', '--mode', 'plan', '--sandbox'])
+
+    expect(
+      buildAgyArgs(
+        { prompt: 'fix', mode: 'execute', sessionId: 's1' },
+        { sandbox: true, executeMode: 'accept-edits', skipPermissions: false }
+      )
+    ).toEqual([
+      '-p',
+      'fix',
+      '--output-format',
+      'stream-json',
+      '--conversation',
+      's1',
+      '--mode',
+      'accept-edits',
+      '--sandbox',
+    ])
+
+    expect(
+      buildAgyArgs(
+        { prompt: 'fix', mode: 'execute', addDirs: ['/tmp/attachments'] },
+        { sandbox: true, executeMode: 'auto', skipPermissions: true }
+      )
+    ).toEqual([
+      '-p',
+      'fix',
+      '--output-format',
+      'stream-json',
+      '--add-dir',
+      '/tmp/attachments',
+      '--mode',
+      'auto',
+      '--dangerously-skip-permissions',
+      '--sandbox',
+    ])
+  })
 })
 
 describe('truncateByBytes & extractFeishuText', () => {
@@ -51,11 +96,96 @@ describe('truncateByBytes & extractFeishuText', () => {
     expect(head + overflow).toBe('你好世界hello')
   })
 
-  test('strips @mention placeholders from feishu text', () => {
+  test('strips @mention placeholders from feishu text and parses post messages', () => {
     expect(extractFeishuText('text', JSON.stringify({ text: '@_user_1  /status ' }))).toBe(
       '/status'
     )
-    expect(extractFeishuText('image', JSON.stringify({ text: 'hi' }))).toBeNull()
+    expect(
+      extractFeishuText(
+        'post',
+        JSON.stringify({
+          title: '标题',
+          content: [[{ tag: 'text', text: '@_user_1 第一行' }], [{ tag: 'text', text: '第二行' }]],
+        })
+      )
+    ).toBe('标题\n第一行\n第二行')
+    expect(
+      extractFeishuText(
+        'post',
+        JSON.stringify({
+          zh_cn: {
+            content: [[{ tag: 'text', text: '切换到 feishu-agent-bridge' }]],
+          },
+        })
+      )
+    ).toBe('切换到 feishu-agent-bridge')
+    expect(extractFeishuText('image', JSON.stringify({ image_key: 'img_1' }))).toBeNull()
+    expect(extractFeishuPayload('image', JSON.stringify({ image_key: 'img_1' }))).toEqual({
+      text: '',
+      attachments: [{ type: 'image', fileKey: 'img_1' }],
+    })
+    expect(
+      extractFeishuPayload('file', JSON.stringify({ file_key: 'file_1', file_name: 'report.pdf' }))
+    ).toEqual({
+      text: '',
+      attachments: [{ type: 'file', fileKey: 'file_1', fileName: 'report.pdf' }],
+    })
+    expect(
+      extractFeishuPayload(
+        'post',
+        JSON.stringify({
+          content: [
+            [{ tag: 'text', text: '看下这张图' }],
+            [{ tag: 'img', image_key: 'img_in_post' }],
+          ],
+        })
+      )
+    ).toEqual({
+      text: '看下这张图',
+      attachments: [{ type: 'image', fileKey: 'img_in_post' }],
+    })
+  })
+
+  test('falls back to plain text messages when card creation fails', async () => {
+    const sentTexts: string[] = []
+    const mockClient = {
+      cardkit: {
+        v1: {
+          card: {
+            create: async () => ({ code: 99991672, msg: 'no permission' }),
+          },
+        },
+      },
+      im: {
+        v1: {
+          message: {
+            reply: async () => ({ code: 230001, msg: 'card rejected' }),
+            create: async (req: { data: { msg_type: string; content: string } }) => {
+              if (req.data.msg_type === 'text') {
+                sentTexts.push((JSON.parse(req.data.content) as { text: string }).text)
+                return { code: 0, data: { message_id: 'om_text_1' } }
+              }
+              return { code: 230001, msg: 'card rejected' }
+            },
+          },
+        },
+      },
+    } as unknown as lark.Client
+
+    const card = new StreamingCardSession({
+      client: mockClient,
+      chatId: 'oc_test',
+      replyToMessageId: 'om_req',
+      title: 'agy · test',
+    })
+
+    await card.start('正在处理…')
+    card.update('中间流式更新')
+    await card.finish('最终回复结果', 'footer')
+
+    expect(sentTexts.length).toBe(2)
+    expect(sentTexts[0]).toContain('正在处理…')
+    expect(sentTexts[1]).toContain('最终回复结果')
   })
 })
 
@@ -89,7 +219,9 @@ describe('MessageRouter', () => {
   function createHarness() {
     const store = new SessionStore(':memory:')
     const replies: string[] = []
+    const cardUpdates: string[] = []
     const cardFinishes: string[] = []
+    const cardFooters: Array<string | undefined> = []
     const runCalls: AgentRunOptions[] = []
 
     const mockProvider: AgentProvider = {
@@ -102,6 +234,8 @@ describe('MessageRouter', () => {
           yield { type: 'done', finalText: '摘要：已完成 A，下一步 B。' }
           return
         }
+        yield { type: 'tool', name: 'view_file', status: 'running', detail: 'src/index.ts' }
+        yield { type: 'tool', name: 'view_file', status: 'done', detail: 'src/index.ts' }
         yield { type: 'delta', text: `收到:${options.prompt}` }
         yield { type: 'done', finalText: `收到:${options.prompt}`, durationSeconds: 1.2 }
       },
@@ -114,12 +248,18 @@ describe('MessageRouter', () => {
       async replyText(_messageId, text) {
         replies.push(text)
       },
+      async downloadAttachment(_messageId, attachment, targetDir) {
+        return `${targetDir}/${attachment.fileName ?? `${attachment.fileKey}.png`}`
+      },
       createStreamingCard() {
         return {
           async start() {},
-          update() {},
-          async finish(finalText: string) {
+          update(fullText: string) {
+            cardUpdates.push(fullText)
+          },
+          async finish(finalText: string, footerNote?: string) {
             cardFinishes.push(finalText)
+            cardFooters.push(footerNote)
           },
         }
       },
@@ -132,6 +272,8 @@ describe('MessageRouter', () => {
       defaultProvider: 'mock',
       defaultMode: 'plan',
       agySandbox: true,
+      agyExecuteMode: 'auto',
+      agySkipPermissions: false,
       agyBin: 'agy',
       agentTimeoutMs: 60_000,
       messageMaxAgeMs: 300_000,
@@ -147,7 +289,7 @@ describe('MessageRouter', () => {
     }
 
     const router = new MessageRouter({ config, store, registry, feishu })
-    return { store, replies, cardFinishes, runCalls, router }
+    return { store, replies, cardUpdates, cardFinishes, cardFooters, runCalls, router }
   }
 
   test('rejects unauthorized sender with open_id hint and drops stale messages', async () => {
@@ -189,7 +331,7 @@ describe('MessageRouter', () => {
   }
 
   test('handles normal prompt and soft /compact lifecycle', async () => {
-    const { router, cardFinishes, runCalls, store } = createHarness()
+    const { router, cardUpdates, cardFinishes, cardFooters, runCalls, store } = createHarness()
     await router.handleMessage({
       eventId: 'e10',
       traceId: 't10',
@@ -203,8 +345,13 @@ describe('MessageRouter', () => {
 
     // 等待队列异步任务完成
     await waitUntil(() => cardFinishes.length >= 1)
+    expect(
+      cardUpdates.some((text) => text.includes('执行过程') && text.includes('view_file'))
+    ).toBe(true)
     expect(cardFinishes[0]).toContain('工作目录')
     expect(cardFinishes[0]).toContain('收到:帮我看下代码')
+    expect(cardFinishes[0]).not.toContain('执行过程')
+    expect(cardFooters[0]).toContain('步骤: 1 步')
     expect(store.getSession('p2p:c1')?.externalSessionId).toBe('ext-session-1')
 
     await router.handleMessage({
@@ -246,5 +393,25 @@ describe('MessageRouter', () => {
     expect(
       buildSessionKey({ chatType: 'group', chatId: 'c2', rootId: 'r1', messageId: 'm2' })
     ).toBe('thread:c2:r1')
+  })
+
+  test('downloads attachments and passes addDirs into provider.run', async () => {
+    const { router, cardFinishes, runCalls, store } = createHarness()
+    await router.handleMessage({
+      eventId: 'e20',
+      traceId: 't20',
+      messageId: 'm20',
+      chatId: 'c1',
+      chatType: 'p2p',
+      senderOpenId: 'ou_allowed',
+      text: '',
+      attachments: [{ type: 'image', fileKey: 'img_abc' }],
+      createTimeMs: Date.now(),
+    })
+
+    await waitUntil(() => cardFinishes.length >= 1)
+    expect(runCalls[0]?.prompt).toContain('img_abc.png')
+    expect(runCalls[0]?.addDirs?.length).toBe(1)
+    store.close()
   })
 })
