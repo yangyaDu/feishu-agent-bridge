@@ -40,14 +40,13 @@
 | `/use <项目别名>` | - | 切换当前工作项目，并恢复该项目对应的历史上下文（需空闲时执行） |
 | `/diff` | `改动`、`diff` | 查看当前工作项目的 Git 分支与未提交修改摘要 |
 
-### 2.3 模型、推理强度与运行模式
+### 2.3 模型与运行模式
 
 | 指令 | 说明 |
 | --- | --- |
 | `/mode <plan\|execute>` | 切换只读规划（`plan`）或执行（`execute`）模式 |
 | `/model` 或 `/models` | 查看当前模型并列出底层支持的可用模型列表 |
-| `/model <序号\|关键字\|ID>` | 按编号、名称关键字或完整 ID 切换模型（如 `/model gemini-4-hydrogen`）；`/model default` 或 `/model reset` 恢复默认 |
-| `/effort [low\|medium\|high\|xhigh\|max\|default]` | 查看或切换推理强度；`default` 或 `reset` 恢复默认 |
+| `/model <序号\|关键字\|ID>` | 按编号、名称关键字或完整 ID 切换模型（模型 ID 自带档位，如 `/model gemini-4-hydrogen-low`）；`/model default` 或 `/model reset` 恢复默认 |
 | `/provider <名称>` | 切换底层 Agent 引擎（当前默认已注册 `agy`，需空闲时执行） |
 
 ---

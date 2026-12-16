@@ -1,7 +1,6 @@
 import { Database } from 'bun:sqlite'
 import { mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
-import type { AgentEffort } from '../agent/types'
 import type { ExecutionMode } from '../config'
 
 export type SessionRecord = {
@@ -11,7 +10,6 @@ export type SessionRecord = {
   projectKey: string
   mode: ExecutionMode
   model: string | null
-  effort: AgentEffort | null
   turnCount: number
   pendingSummary: string | null
   createdAt: number
@@ -25,7 +23,6 @@ type SessionRow = {
   project_key: string
   mode: string
   model: string | null
-  effort: string | null
   turn_count: number
   pending_summary: string | null
   created_at: number
@@ -42,7 +39,6 @@ CREATE TABLE IF NOT EXISTS sessions (
   project_key TEXT NOT NULL,
   mode TEXT NOT NULL,
   model TEXT,
-  effort TEXT,
   turn_count INTEGER NOT NULL DEFAULT 0,
   pending_summary TEXT,
   created_at INTEGER NOT NULL,
@@ -88,16 +84,6 @@ export class SessionStore {
     if (!existing.has('model')) {
       this.db.run('ALTER TABLE sessions ADD COLUMN model TEXT')
     }
-    if (!existing.has('effort')) {
-      this.db.run('ALTER TABLE sessions ADD COLUMN effort TEXT')
-    }
-  }
-
-  private normalizeEffort(raw: string | null): AgentEffort | null {
-    if (raw === 'low' || raw === 'medium' || raw === 'high' || raw === 'xhigh' || raw === 'max') {
-      return raw
-    }
-    return null
   }
 
   private mapRow(row: SessionRow): SessionRecord {
@@ -108,7 +94,6 @@ export class SessionStore {
       projectKey: row.project_key,
       mode: row.mode === 'execute' ? 'execute' : 'plan',
       model: row.model ?? null,
-      effort: this.normalizeEffort(row.effort),
       turnCount: row.turn_count,
       pendingSummary: row.pending_summary,
       createdAt: row.created_at,
@@ -145,7 +130,6 @@ export class SessionStore {
       projectKey: defaults.projectKey,
       mode: defaults.mode,
       model: null,
-      effort: null,
       turnCount: 0,
       pendingSummary: null,
       createdAt: now,
@@ -286,10 +270,6 @@ export class SessionStore {
 
   setModel(sessionKey: string, model: string | null): void {
     this.updateFields(sessionKey, { model })
-  }
-
-  setEffort(sessionKey: string, effort: AgentEffort | null): void {
-    this.updateFields(sessionKey, { effort })
   }
 
   setProvider(

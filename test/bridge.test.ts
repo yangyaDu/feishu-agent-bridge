@@ -107,6 +107,23 @@ describe('parseAgyStreamLine', () => {
     ])
 
     expect(
+      buildAgyArgs(
+        { prompt: 'fix', mode: 'plan', model: 'gemini-4-hydrogen-high', effort: 'low' },
+        { sandbox: true, executeMode: 'auto', skipPermissions: false }
+      )
+    ).toEqual([
+      '-p',
+      'fix',
+      '--output-format',
+      'stream-json',
+      '--model',
+      'gemini-4-hydrogen-high',
+      '--mode',
+      'plan',
+      '--sandbox',
+    ])
+
+    expect(
       parseAgyModelsOutput(
         'gemini-4-neon-low\tGemini 4 Neon (Low)\nclaude-sonnet-5-5-medium       Claude Sonnet 5.5 (Medium)\n'
       )
@@ -954,7 +971,7 @@ describe('MessageRouter', () => {
     store.close()
   })
 
-  test('supports /model, /effort, low-effort /compact, and token breakdown + bloat hint', async () => {
+  test('supports /model, low-effort /compact, and token breakdown + bloat hint', async () => {
     const store = new SessionStore(':memory:')
     const replies: string[] = []
     const cardFinishes: string[] = []
@@ -1039,7 +1056,7 @@ describe('MessageRouter', () => {
       chatId: 'cm1',
       chatType: 'p2p',
       senderOpenId: 'ou_allowed',
-      text: '/model /effort',
+      text: '/model /status',
       createTimeMs: Date.now(),
     })
     expect(replies[0]).toContain('无效的模型名称')
@@ -1055,18 +1072,7 @@ describe('MessageRouter', () => {
       text: '/model 2',
       createTimeMs: Date.now(),
     })
-    await router.handleMessage({
-      eventId: 'm2',
-      traceId: 'tm2',
-      messageId: 'mm2',
-      chatId: 'cm1',
-      chatType: 'p2p',
-      senderOpenId: 'ou_allowed',
-      text: '/effort high',
-      createTimeMs: Date.now(),
-    })
     expect(replies[1]).toContain('claude-sonnet-5-5-medium')
-    expect(replies[2]).toContain('high')
 
     await router.handleMessage({
       eventId: 'm3',
@@ -1080,7 +1086,6 @@ describe('MessageRouter', () => {
     })
     await waitUntil(() => cardFinishes.length >= 1)
     expect(runCalls[0]?.model).toBe('claude-sonnet-5-5-medium')
-    expect(runCalls[0]?.effort).toBe('high')
     expect(cardFooters[0]).toContain('Tokens: 89.2k (in 85.0k / out 1.2k / think 3.0k)')
     expect(cardFinishes[0]).toContain('上下文较长')
 

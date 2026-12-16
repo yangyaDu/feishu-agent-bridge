@@ -284,7 +284,6 @@ export async function runPromptTask(
       sessionId: session.externalSessionId ?? undefined,
       mode: session.mode,
       model: session.model ?? undefined,
-      effort: session.effort ?? undefined,
       timeoutMs: ctx.config.agentTimeoutMs,
       signal,
     })) {
@@ -396,8 +395,10 @@ export async function runPromptTask(
     const sections = [headerLine, output, partialAttachmentNotice, changeSummary, bloatHint].filter(
       Boolean
     )
+    const turnDurationSeconds = (Date.now() - startedAt) / 1000
     log.info('[Router] Agent 任务执行完成', {
-      durationSeconds: finalDuration,
+      durationSeconds: Number(turnDurationSeconds.toFixed(2)),
+      cliDurationSeconds: finalDuration,
       steps: timeline.length,
       changedFiles: gitAfter?.statusLines.length ?? 0,
     })
@@ -411,7 +412,7 @@ export async function runPromptTask(
         mode: session.mode,
         sessionId: latestSessionId,
         stepCount: timeline.length,
-        durationSeconds: finalDuration,
+        durationSeconds: turnDurationSeconds,
         usage: finalUsage,
         traceId: msg.traceId,
       })
@@ -438,6 +439,13 @@ export async function runCompactTask(
   const project = await resolveProject(ctx, session.projectKey, msg.messageId)
   if (!project || signal.aborted) return
 
+  const log = logger.child({
+    traceId: msg.traceId,
+    sessionKey,
+    projectKey: project.key,
+    provider: session.provider,
+  })
+
   const provider = ctx.registry.get(session.provider)
   const card = ctx.feishu.createStreamingCard({
     chatId: msg.chatId,
@@ -446,6 +454,7 @@ export async function runCompactTask(
     traceId: msg.traceId,
   })
   await card.start('🗜️ 正在生成当前会话的压缩摘要…')
+  log.info('[Router] 开始压缩会话上下文', { externalSessionId: session.externalSessionId })
 
   let accumulated = ''
   let finalSummary = ''
@@ -454,6 +463,7 @@ export async function runCompactTask(
 
   try {
     if (signal.aborted) {
+      log.info('[Router] 压缩上下文在启动前已中止')
       await card.finish('⏹ **压缩已中止**', undefined, 'aborted')
       return
     }
@@ -462,7 +472,6 @@ export async function runCompactTask(
       cwd: project.path,
       sessionId: session.externalSessionId,
       mode: 'plan',
-      model: session.model ?? undefined,
       effort: 'low',
       timeoutMs: ctx.config.agentTimeoutMs,
       signal,
@@ -485,11 +494,13 @@ export async function runCompactTask(
     }
 
     if (abortedReason || signal.aborted) {
+      log.info('[Router] 压缩上下文已被主动中止')
       await card.finish('⏹ **压缩已中止**', undefined, 'aborted')
       return
     }
 
     if (errorMessage || !finalSummary) {
+      log.warn('[Router] 压缩上下文失败', { errorMessage: errorMessage || '模型未返回摘要内容' })
       await card.finish(
         `❌ 压缩摘要生成失败：${errorMessage || '模型未返回摘要内容'}`,
         undefined,
@@ -499,6 +510,7 @@ export async function runCompactTask(
     }
 
     ctx.store.resetSession(sessionKey, finalSummary)
+    log.info('[Router] 压缩上下文完成', { summaryLength: finalSummary.length })
     await card.finish(
       `✅ **已完成上下文压缩，并重置为新会话**（下一条消息将自动携带以下摘要）：\n\n${finalSummary}`,
       `引擎: ${session.provider} | 项目: ${session.projectKey} | 新会话待命`,
@@ -506,6 +518,7 @@ export async function runCompactTask(
     )
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err)
+    log.error('[Router] 压缩上下文发生异常', { err })
     await card.finish(`❌ 压缩过程中发生异常：${message}`, undefined, 'error')
   }
 }

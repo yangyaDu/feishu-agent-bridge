@@ -1,13 +1,10 @@
 import { existsSync } from 'node:fs'
-import type { AgentEffort } from '../agent/types'
 import { reloadProjectsConfig } from '../config'
 import type { IncomingFeishuMessage } from '../feishu/client'
 import type { SessionRecord } from '../session/store'
 import { formatGitChangeBlock, getGitWorkspaceSummary } from '../utils/git'
 import { logger } from '../utils/logger'
 import type { RouterContext } from './index'
-
-const VALID_EFFORTS = new Set<AgentEffort>(['low', 'medium', 'high', 'xhigh', 'max'])
 
 export async function handleRouterCommand(
   ctx: RouterContext,
@@ -43,7 +40,6 @@ export async function handleRouterCommand(
           '/use <项目别名> - 切换工作项目（按项目保留历史上下文）',
           '/mode <plan|execute> - 切换只读规划 / 执行模式',
           '/model [序号|名称|default] - 列出可用模型或切换模型（也支持 /models）',
-          '/effort [low|medium|high|xhigh|max|default] - 查看或切换推理强度',
           `/provider <名称> - 切换底层 Agent（当前可用：${ctx.registry.listNames().join(', ')}）`,
           '/new - 清空当前上下文并开启新会话（快捷词：新会话）',
           '/compact - 压缩当前上下文摘要并开启新会话',
@@ -62,7 +58,7 @@ export async function handleRouterCommand(
           `引擎：${session.provider}`,
           `项目：${session.projectKey} (${project?.path ?? '未知路径'})`,
           `模式：${session.mode}`,
-          `模型：${session.model ?? '默认'} | 推理强度：${session.effort ?? '默认'}`,
+          `模型：${session.model ?? '默认'}`,
           `底层会话：${session.externalSessionId ?? '未建立'}`,
           `累计轮次：${session.turnCount}`,
           `待注入压缩摘要：${session.pendingSummary ? '有' : '无'}`,
@@ -258,34 +254,6 @@ export async function handleRouterCommand(
       ctx.store.setModel(session.sessionKey, resolvedId)
       const suffix = isRunning ? '（将在下一轮任务生效）' : ''
       await ctx.feishu.replyText(msg.messageId, `已将当前会话模型切换为：${resolvedLabel}${suffix}`)
-      return
-    }
-
-    case '/effort': {
-      if (!arg) {
-        await ctx.feishu.replyText(
-          msg.messageId,
-          `当前推理强度：${session.effort ?? '默认'}\n用法：/effort <low|medium|high|xhigh|max|default>`
-        )
-        return
-      }
-      const normalized = arg.toLowerCase()
-      if (normalized === 'default' || normalized === 'reset') {
-        ctx.store.setEffort(session.sessionKey, null)
-        const suffix = isRunning ? '（将在下一轮任务生效）' : ''
-        await ctx.feishu.replyText(msg.messageId, `已恢复默认推理强度${suffix}`)
-        return
-      }
-      if (!VALID_EFFORTS.has(normalized as AgentEffort)) {
-        await ctx.feishu.replyText(
-          msg.messageId,
-          '用法：/effort <low|medium|high|xhigh|max|default>'
-        )
-        return
-      }
-      ctx.store.setEffort(session.sessionKey, normalized as AgentEffort)
-      const suffix = isRunning ? '（将在下一轮任务生效）' : ''
-      await ctx.feishu.replyText(msg.messageId, `已将推理强度切换为：${normalized}${suffix}`)
       return
     }
 

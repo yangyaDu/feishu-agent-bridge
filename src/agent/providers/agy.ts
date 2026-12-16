@@ -174,6 +174,8 @@ function killProcessGroup(pid: number | undefined): void {
   }, 1500).unref?.()
 }
 
+const MODEL_EFFORT_SUFFIX_PATTERN = /-(low|medium|high|xhigh|max)$/i
+
 export function buildAgyArgs(
   options: Pick<
     AgentRunOptions,
@@ -191,7 +193,8 @@ export function buildAgyArgs(
     args.push('--model', options.model)
   }
 
-  if (options.effort) {
+  // agy 中带强度后缀的模型 ID（如 gemini-4-hydrogen-high）与 --effort 互斥，跳过 --effort 避免 CLI 报冲突
+  if (options.effort && (!options.model || !MODEL_EFFORT_SUFFIX_PATTERN.test(options.model))) {
     args.push('--effort', options.effort)
   }
 
