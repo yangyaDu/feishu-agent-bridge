@@ -49,6 +49,8 @@ type QueuedTaskItem = {
   msg: IncomingFeishuMessage
   mergedCount: number
   task: (item: QueuedTaskItem) => Promise<void>
+  controller: AbortController
+  state: 'queued' | 'running'
   cancelled: boolean
 }
 
@@ -64,9 +66,13 @@ export type RouterContext = {
   store: SessionStore
   registry: AgentRegistry
   feishu: BridgeFeishuAdapter
-  activeControllers: Map<string, AbortController>
+  isSessionRunning: (sessionKey: string) => boolean
   getQueuedCount: (sessionKey: string) => number
-  clearPendingQueue: (sessionKey: string) => number
+  cancelSession: (
+    sessionKey: string,
+    chatId: string,
+    chatType: string
+  ) => { stoppedRunning: number; droppedQueued: number }
   enqueueCompact: (sessionKey: string, msg: IncomingFeishuMessage) => void
 }
 
@@ -75,11 +81,19 @@ const SHORTCUT_COMMAND_MAP: Record<string, string> = {
   停: '/stop',
   停下: '/stop',
   取消: '/stop',
+  算了: '/stop',
+  别答了: '/stop',
   stop: '/stop',
+  cancel: '/stop',
   状态: '/status',
   status: '/status',
   帮助: '/help',
   help: '/help',
+  命令: '/help',
+  指令: '/help',
+  改动: '/diff',
+  diff: '/diff',
+  项目: '/projects',
   新会话: '/new',
 }
 
@@ -116,6 +130,7 @@ export class MessageRouter {
   private readonly ctx: RouterContext
   private readonly sessionQueues = new Map<string, Promise<void>>()
   private readonly pendingQueues = new Map<string, QueuedTaskItem[]>()
+  private readonly sessionTasks = new Map<string, Set<QueuedTaskItem>>()
   private readonly debounceBuckets = new Map<string, DebounceBucket>()
   private readonly debounce: { text: number; attachment: number; maxWait: number }
 
@@ -131,13 +146,23 @@ export class MessageRouter {
       store: deps.store,
       registry: deps.registry,
       feishu: deps.feishu,
-      activeControllers: new Map(),
+      isSessionRunning: (sessionKey) => {
+        const tasks = this.sessionTasks.get(sessionKey)
+        if (!tasks) return false
+        for (const t of tasks) {
+          if (t.state === 'running' && !t.cancelled) return true
+        }
+        return false
+      },
       getQueuedCount: (sessionKey) =>
-        (this.pendingQueues.get(sessionKey)?.length ?? 0) +
+        (this.pendingQueues.get(sessionKey)?.filter((t) => !t.cancelled).length ?? 0) +
         (this.debounceBuckets.has(sessionKey) ? 1 : 0),
-      clearPendingQueue: (sessionKey) => this.clearQueue(sessionKey),
+      cancelSession: (sessionKey, chatId, chatType) =>
+        this.cancelMatchingSessions(sessionKey, chatId, chatType),
       enqueueCompact: (key, message) =>
-        this.enqueueTask(key, 'compact', message, () => runCompactTask(this.ctx, key, message)),
+        this.enqueueTask(key, 'compact', message, (item) =>
+          runCompactTask(this.ctx, key, message, item.controller.signal)
+        ),
     }
   }
 
@@ -146,7 +171,7 @@ export class MessageRouter {
     if (!bucket) return 0
     clearTimeout(bucket.timer)
     this.debounceBuckets.delete(sessionKey)
-    return bucket.mergedCount
+    return 1
   }
 
   private flushDebounce(sessionKey: string): void {
@@ -155,21 +180,74 @@ export class MessageRouter {
     clearTimeout(bucket.timer)
     this.debounceBuckets.delete(sessionKey)
     this.enqueueTask(sessionKey, 'prompt', bucket.msg, (item) =>
-      runPromptTask(this.ctx, sessionKey, item.msg)
+      runPromptTask(this.ctx, sessionKey, item.msg, item.controller.signal)
     )
   }
 
-  private clearQueue(sessionKey: string): number {
-    let count = this.clearDebounce(sessionKey)
+  private cancelSessionKey(sessionKey: string): { stoppedRunning: number; droppedQueued: number } {
+    let stoppedRunning = 0
+    let droppedQueued = this.clearDebounce(sessionKey)
+
     const queue = this.pendingQueues.get(sessionKey)
     if (queue && queue.length > 0) {
       for (const item of queue) {
-        item.cancelled = true
+        if (!item.cancelled) {
+          item.cancelled = true
+          item.controller.abort()
+          droppedQueued += 1
+        }
       }
-      count += queue.length
       this.pendingQueues.delete(sessionKey)
     }
-    return count
+
+    const tasks = this.sessionTasks.get(sessionKey)
+    if (tasks) {
+      for (const task of tasks) {
+        if (task.cancelled) continue
+        task.cancelled = true
+        task.controller.abort()
+        if (task.state === 'running') {
+          stoppedRunning += 1
+        } else {
+          droppedQueued += 1
+        }
+      }
+    }
+
+    return { stoppedRunning, droppedQueued }
+  }
+
+  private cancelMatchingSessions(
+    sessionKey: string,
+    chatId: string,
+    chatType: string
+  ): { stoppedRunning: number; droppedQueued: number } {
+    const direct = this.cancelSessionKey(sessionKey)
+    if (direct.stoppedRunning > 0 || direct.droppedQueued > 0 || chatType === 'p2p') {
+      return direct
+    }
+
+    // 群聊直接发 /stop（未回复原话题）时，兜底中止同群所有活跃/排队话题
+    const prefix = `thread:${chatId}:`
+    const targetKeys = new Set<string>()
+    for (const key of this.sessionTasks.keys()) {
+      if (key.startsWith(prefix)) targetKeys.add(key)
+    }
+    for (const key of this.pendingQueues.keys()) {
+      if (key.startsWith(prefix)) targetKeys.add(key)
+    }
+    for (const key of this.debounceBuckets.keys()) {
+      if (key.startsWith(prefix)) targetKeys.add(key)
+    }
+
+    let stoppedRunning = 0
+    let droppedQueued = 0
+    for (const key of targetKeys) {
+      const res = this.cancelSessionKey(key)
+      stoppedRunning += res.stoppedRunning
+      droppedQueued += res.droppedQueued
+    }
+    return { stoppedRunning, droppedQueued }
   }
 
   async handleMessage(msg: IncomingFeishuMessage): Promise<void> {
@@ -228,14 +306,14 @@ export class MessageRouter {
     }
 
     const isSessionActive =
-      this.ctx.activeControllers.has(sessionKey) ||
+      (this.sessionTasks.get(sessionKey)?.size ?? 0) > 0 ||
       this.sessionQueues.has(sessionKey) ||
       (this.pendingQueues.get(sessionKey)?.length ?? 0) > 0
 
     // 会话忙碌中，直接进入排队或合并进队尾，不走空闲防抖
     if (isSessionActive) {
       this.enqueueTask(sessionKey, 'prompt', msg, (item) =>
-        runPromptTask(this.ctx, sessionKey, item.msg)
+        runPromptTask(this.ctx, sessionKey, item.msg, item.controller.signal)
       )
       return
     }
@@ -245,7 +323,7 @@ export class MessageRouter {
 
     if (waitMs <= 0 && !existingBucket) {
       this.enqueueTask(sessionKey, 'prompt', msg, (item) =>
-        runPromptTask(this.ctx, sessionKey, item.msg)
+        runPromptTask(this.ctx, sessionKey, item.msg, item.controller.signal)
       )
       return
     }
@@ -307,12 +385,33 @@ export class MessageRouter {
       }
     }
 
-    const running = this.ctx.activeControllers.has(sessionKey)
-    const aheadCount = queue.length + (running || this.sessionQueues.has(sessionKey) ? 1 : 0)
+    const activeTasks = this.sessionTasks.get(sessionKey)
+    let aheadCount = 0
+    if (activeTasks) {
+      for (const t of activeTasks) {
+        if (!t.cancelled) aheadCount += 1
+      }
+    } else if (this.sessionQueues.has(sessionKey)) {
+      aheadCount = queue.length + 1
+    }
 
-    const item: QueuedTaskItem = { kind, msg, mergedCount: 1, task, cancelled: false }
+    const item: QueuedTaskItem = {
+      kind,
+      msg,
+      mergedCount: 1,
+      task,
+      controller: new AbortController(),
+      state: 'queued',
+      cancelled: false,
+    }
     queue.push(item)
     this.pendingQueues.set(sessionKey, queue)
+    let taskSet = this.sessionTasks.get(sessionKey)
+    if (!taskSet) {
+      taskSet = new Set()
+      this.sessionTasks.set(sessionKey, taskSet)
+    }
+    taskSet.add(item)
 
     if (aheadCount > 0) {
       this.ctx.feishu
@@ -345,7 +444,8 @@ export class MessageRouter {
           }
         }
 
-        if (item.cancelled) return
+        if (item.cancelled || item.controller.signal.aborted) return
+        item.state = 'running'
 
         try {
           await item.task(item)
@@ -369,6 +469,14 @@ export class MessageRouter {
                 err: replyErr,
               })
             })
+        } finally {
+          const set = this.sessionTasks.get(sessionKey)
+          if (set) {
+            set.delete(item)
+            if (set.size === 0) {
+              this.sessionTasks.delete(sessionKey)
+            }
+          }
         }
       })
 
@@ -381,15 +489,13 @@ export class MessageRouter {
   }
 
   abortAll(): void {
-    for (const sessionKey of this.debounceBuckets.keys()) {
-      this.clearDebounce(sessionKey)
+    const keys = new Set<string>([
+      ...this.debounceBuckets.keys(),
+      ...this.pendingQueues.keys(),
+      ...this.sessionTasks.keys(),
+    ])
+    for (const sessionKey of keys) {
+      this.cancelSessionKey(sessionKey)
     }
-    for (const sessionKey of this.pendingQueues.keys()) {
-      this.clearQueue(sessionKey)
-    }
-    for (const controller of this.ctx.activeControllers.values()) {
-      controller.abort()
-    }
-    this.ctx.activeControllers.clear()
   }
 }

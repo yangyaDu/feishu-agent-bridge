@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test'
-import { mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type * as lark from '@larksuiteoapi/node-sdk'
@@ -8,7 +8,7 @@ import { AgentRegistry } from '../src/agent/registry'
 import type { AgentEvent, AgentProvider, AgentRunOptions } from '../src/agent/types'
 import type { AppConfig } from '../src/config'
 import { extractFeishuPayload, extractFeishuText } from '../src/feishu/client'
-import { StreamingCardSession, truncateByBytes } from '../src/feishu/streaming-card'
+import { buildCardJson, StreamingCardSession, truncateByBytes } from '../src/feishu/streaming-card'
 import { type BridgeFeishuAdapter, buildSessionKey, MessageRouter } from '../src/router'
 import { SessionStore } from '../src/session/store'
 import {
@@ -323,6 +323,79 @@ describe('truncateByBytes & extractFeishuText', () => {
 
     expect(captured.settings).toEqual({ config: { streaming_mode: false } })
     expect(captured.updateCardJson?.header?.template).toBe('orange')
+  })
+
+  test('includes fast streaming_config and coalesces inflight updates into latest snapshot', async () => {
+    const streamingJson = buildCardJson('title', 'init', true) as {
+      config?: {
+        streaming_config?: {
+          print_frequency_ms?: { default?: number }
+          print_step?: { default?: number }
+          print_strategy?: string
+        }
+      }
+    }
+    expect(streamingJson.config?.streaming_config?.print_frequency_ms?.default).toBe(30)
+    expect(streamingJson.config?.streaming_config?.print_step?.default).toBe(4)
+    expect(streamingJson.config?.streaming_config?.print_strategy).toBe('fast')
+
+    const nonStreamingJson = buildCardJson('title', 'done', false) as {
+      config?: Record<string, unknown>
+    }
+    expect(nonStreamingJson.config?.streaming_config).toBeUndefined()
+
+    const pushedContents: string[] = []
+    let releaseFirstPush!: () => void
+    const firstPushGate = new Promise<void>((resolve) => {
+      releaseFirstPush = resolve
+    })
+
+    const mockClient = {
+      cardkit: {
+        v1: {
+          card: {
+            create: async () => ({ code: 0, data: { card_id: 'card_fast' } }),
+            settings: async () => ({ code: 0 }),
+            update: async () => ({ code: 0 }),
+          },
+          cardElement: {
+            content: async (req: { data: { content: string } }) => {
+              pushedContents.push(req.data.content)
+              if (pushedContents.length === 1) {
+                await firstPushGate
+              }
+              return { code: 0 }
+            },
+          },
+        },
+      },
+      im: {
+        v1: {
+          message: {
+            create: async () => ({ code: 0, data: { message_id: 'om_fast_1' } }),
+          },
+        },
+      },
+    } as unknown as lark.Client
+
+    const card = new StreamingCardSession({ client: mockClient, chatId: 'oc_fast', title: 'agy' })
+    await card.start('init')
+
+    // 首次 update 立即发出请求；在请求未返回期间连续到达多次更新，只应合并发送最新一次快照
+    card.update('step-1')
+    card.update('step-2')
+    card.update('step-3')
+    await new Promise((r) => setTimeout(r, 120))
+    card.update('step-4')
+    releaseFirstPush()
+
+    await new Promise((r) => setTimeout(r, 150))
+    await card.finish('final')
+
+    expect(pushedContents[0]).toBe('step-1')
+    expect(pushedContents).toContain('step-4')
+    expect(pushedContents).not.toContain('step-2')
+    expect(pushedContents).not.toContain('step-3')
   })
 })
 
@@ -1073,6 +1146,167 @@ describe('MessageRouter', () => {
     expect(runCalls[0]?.prompt).toContain('【引用的历史消息】')
     expect(runCalls[0]?.prompt).toContain('登录接口超时问题')
     expect(runCalls[0]?.prompt).toContain('把这里改成重试 3 次')
+    store.close()
+  })
+
+  test('aborts during startup window and supports group-level /stop fallback without reply', async () => {
+    const store = new SessionStore(':memory:')
+    const replies: string[] = []
+    const cardFinishes: Array<{ text: string; status?: string }> = []
+    const runCalls: AgentRunOptions[] = []
+    let downloadStarted = false
+    let releaseDownload!: () => void
+    const downloadGate = new Promise<void>((resolve) => {
+      releaseDownload = resolve
+    })
+    let releaseGroupRun!: () => void
+    const groupRunGate = new Promise<void>((resolve) => {
+      releaseGroupRun = resolve
+    })
+
+    const provider: AgentProvider = {
+      name: 'mock',
+      async *run(options: AgentRunOptions): AsyncIterable<AgentEvent> {
+        runCalls.push(options)
+        await new Promise<void>((resolve) => {
+          options.signal?.addEventListener('abort', () => resolve(), { once: true })
+          void groupRunGate.then(resolve)
+        })
+        if (options.signal?.aborted) {
+          yield { type: 'aborted', reason: '任务已被主动中止（/stop）。' }
+          return
+        }
+        yield { type: 'done', finalText: 'ok' }
+      },
+    }
+
+    const registry = new AgentRegistry()
+    registry.register(provider)
+
+    const feishu: BridgeFeishuAdapter = {
+      async replyText(_messageId, text) {
+        replies.push(text)
+      },
+      async downloadAttachment(_messageId, attachment, targetDir) {
+        downloadStarted = true
+        await downloadGate
+        return `${targetDir}/${attachment.fileKey}.png`
+      },
+      createStreamingCard() {
+        return {
+          async start() {},
+          update() {},
+          async finish(finalText: string, _footerNote?: string, status?: string) {
+            cardFinishes.push({ text: finalText, status })
+          },
+        }
+      },
+    }
+
+    const config: AppConfig = {
+      feishuAppId: 'cli_test',
+      feishuAppSecret: 'sec_test',
+      allowedOpenIds: new Set(['ou_allowed']),
+      defaultProvider: 'mock',
+      defaultMode: 'plan',
+      agySandbox: true,
+      agySkipPermissions: false,
+      agentTimeoutMs: 60_000,
+      messageMaxAgeMs: 300_000,
+      dbPath: ':memory:',
+      lockFilePath: './data/test.lock',
+      projectsConfig: {
+        defaultProjectKey: 'cwd-proj',
+        projects: new Map([['cwd-proj', { key: 'cwd-proj', path: tmpdir(), description: 'tmp' }]]),
+      },
+    }
+
+    const router = new MessageRouter({
+      config,
+      store,
+      registry,
+      feishu,
+      debounceMs: { text: 0, attachment: 0, maxWait: 0 },
+    })
+
+    // 1. 附件下载启动窗口期内发送 /stop，不应再调用 provider.run
+    await router.handleMessage({
+      eventId: 'sw1',
+      traceId: 'tsw1',
+      messageId: 'msw1',
+      chatId: 'c_win',
+      chatType: 'p2p',
+      senderOpenId: 'ou_allowed',
+      text: '看这张图',
+      attachments: [{ type: 'image', fileKey: 'img_win' }],
+      createTimeMs: Date.now(),
+    })
+    await waitUntil(() => downloadStarted)
+    await router.handleMessage({
+      eventId: 'sw2',
+      traceId: 'tsw2',
+      messageId: 'msw2',
+      chatId: 'c_win',
+      chatType: 'p2p',
+      senderOpenId: 'ou_allowed',
+      text: '/stop',
+      createTimeMs: Date.now(),
+    })
+    releaseDownload()
+    await waitUntil(() => cardFinishes.length >= 1)
+    expect(runCalls.length).toBe(0)
+    expect(cardFinishes[0]?.status).toBe('aborted')
+
+    // 2. 群聊话题运行中，直接发 /stop（未回复原消息）应兜底中止同群活跃任务
+    await router.handleMessage({
+      eventId: 'sg1',
+      traceId: 'tsg1',
+      messageId: 'msg_root_1',
+      chatId: 'c_group_stop',
+      chatType: 'group',
+      senderOpenId: 'ou_allowed',
+      text: '开始执行一个长任务',
+      createTimeMs: Date.now(),
+    })
+    await waitUntil(() => runCalls.length === 1)
+
+    await router.handleMessage({
+      eventId: 'sg2',
+      traceId: 'tsg2',
+      messageId: 'msg_stop_direct',
+      chatId: 'c_group_stop',
+      chatType: 'group',
+      senderOpenId: 'ou_allowed',
+      text: '/stop',
+      createTimeMs: Date.now(),
+    })
+    releaseGroupRun()
+    await waitUntil(() => cardFinishes.length >= 2)
+    expect(replies.some((r) => r.includes('正在停止当前任务'))).toBe(true)
+    expect(cardFinishes[1]?.status).toBe('aborted')
+    expect(cardFinishes[1]?.text).toContain('任务已中止')
+    store.close()
+  })
+
+  test('keeps docs/BRIDGE_GUIDE.md aligned with all /help commands', async () => {
+    const { router, replies, store } = createHarness()
+    await router.handleMessage({
+      eventId: 'help_doc_1',
+      traceId: 'thd1',
+      messageId: 'mhd1',
+      chatId: 'chd1',
+      chatType: 'p2p',
+      senderOpenId: 'ou_allowed',
+      text: '命令',
+      createTimeMs: Date.now(),
+    })
+    const helpReply = replies[0] ?? ''
+    const guideText = readFileSync(join(process.cwd(), 'docs/BRIDGE_GUIDE.md'), 'utf-8')
+    const commandsInHelp = Array.from(helpReply.matchAll(/^(\/[a-z]+)/gm), (m) => m[1]!)
+    expect(commandsInHelp.length).toBeGreaterThan(8)
+    for (const cmd of commandsInHelp) {
+      expect(guideText).toContain(cmd)
+    }
     store.close()
   })
 })

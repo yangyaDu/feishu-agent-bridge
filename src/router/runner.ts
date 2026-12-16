@@ -16,7 +16,7 @@ import type { RouterContext } from './index'
 const IDLE_WARNING_MS = 6 * 60 * 60 * 1000
 const BLOAT_INPUT_TOKENS_THRESHOLD = 80_000
 const BLOAT_TURN_THRESHOLD = 15
-const HEARTBEAT_INTERVAL_MS = 12_000
+const HEARTBEAT_INTERVAL_MS = 5_000
 const ATTACHMENT_RETENTION_DAYS = 7
 const DATE_DIR_PATTERN = /^\d{4}-\d{2}-\d{2}$/
 const lastPrunedAttachmentsByRoot = new Map<string, string>()
@@ -103,13 +103,15 @@ function recordToolEvent(
 export async function runPromptTask(
   ctx: RouterContext,
   sessionKey: string,
-  msg: IncomingFeishuMessage
+  msg: IncomingFeishuMessage,
+  signal: AbortSignal
 ): Promise<void> {
+  if (signal.aborted) return
   const session = ctx.store.getSession(sessionKey)
   if (!session) return
 
   const project = await resolveProject(ctx, session.projectKey, msg.messageId)
-  if (!project) return
+  if (!project || signal.aborted) return
 
   const log = logger.child({
     traceId: msg.traceId,
@@ -119,12 +121,14 @@ export async function runPromptTask(
   })
 
   const branch = await getGitBranch(project.path)
+  if (signal.aborted) return
   const branchLabel = branch ? ` · 分支 \`${branch}\`` : ''
   const headerLine = `📂 **${project.key}**${branchLabel}`
   const gitBeforeSignature =
     session.mode === 'execute'
       ? ((await getGitWorkspaceSummary(project.path))?.statusLines.join('\n') ?? '')
       : ''
+  if (signal.aborted) return
 
   const provider = ctx.registry.get(session.provider)
   const card = ctx.feishu.createStreamingCard({
@@ -142,12 +146,9 @@ export async function runPromptTask(
     idleHours > 0 ? `\n\n💡 *距上次对话已超过 ${idleHours} 小时，如开始新话题可先发 /new。*` : ''
 
   await card.start(
-    `${headerLine}\n\n⏳ 已收到指令，正在调度 \`${session.provider}\` 处理（模式：\`${session.mode}\`）…${idleHint}`
+    `${headerLine}\n\n⏳ 已收到指令，正在调度 \`${session.provider}\` 处理（模式：\`${session.mode}\`，发送「停」或 /stop 可随时中止）…${idleHint}`
   )
   log.info('[Router] 开始执行 Agent 任务', { cwd: project.path, mode: session.mode })
-
-  const controller = new AbortController()
-  ctx.activeControllers.set(sessionKey, controller)
 
   const startedAt = Date.now()
   let lastActivityAt = startedAt
@@ -158,6 +159,7 @@ export async function runPromptTask(
   let finalDuration: number | undefined
   let finalUsage: AgentUsage | undefined
   let errorMessage = ''
+  let abortedReason = ''
 
   const renderStreamingBody = (thinkingElapsedSec?: number): string => {
     const waitingText =
@@ -183,6 +185,11 @@ export async function runPromptTask(
   let partialAttachmentNotice = ''
 
   try {
+    if (signal.aborted) {
+      await card.finish(`${headerLine}\n\n⏹ **任务已中止**`, undefined, 'aborted')
+      return
+    }
+
     let userPrompt = msg.text.trim()
     let addDirs: string[] | undefined
 
@@ -198,6 +205,10 @@ export async function runPromptTask(
       const failed: string[] = []
 
       for (const att of msg.attachments) {
+        if (signal.aborted) {
+          await card.finish(`${headerLine}\n\n⏹ **任务已中止**`, undefined, 'aborted')
+          return
+        }
         try {
           const savedPath = await ctx.feishu.downloadAttachment(
             att.sourceMessageId ?? msg.messageId,
@@ -246,10 +257,19 @@ export async function runPromptTask(
       userPrompt = promptParts.join('\n\n')
     }
 
+    if (signal.aborted) {
+      await card.finish(`${headerLine}\n\n⏹ **任务已中止**`, undefined, 'aborted')
+      return
+    }
+
     if (msg.parentId && ctx.feishu.getMessageSummary) {
       const parentSummary = await ctx.feishu.getMessageSummary(msg.parentId)
       if (parentSummary) {
         userPrompt = `【引用的历史消息】\n${parentSummary}\n\n---\n【当前指令】\n${userPrompt}`
+      }
+      if (signal.aborted) {
+        await card.finish(`${headerLine}\n\n⏹ **任务已中止**`, undefined, 'aborted')
+        return
       }
     }
 
@@ -266,8 +286,12 @@ export async function runPromptTask(
       model: session.model ?? undefined,
       effort: session.effort ?? undefined,
       timeoutMs: ctx.config.agentTimeoutMs,
-      signal: controller.signal,
+      signal,
     })) {
+      if (signal.aborted) {
+        abortedReason = abortedReason || '任务已被主动中止（/stop）。'
+        break
+      }
       if (ev.type === 'session') {
         if (ev.sessionId !== latestSessionId) {
           latestSessionId = ev.sessionId
@@ -291,9 +315,16 @@ export async function runPromptTask(
         finalText = ev.finalText || accumulated.trim() || '（执行完成，无文本输出）'
         finalDuration = ev.durationSeconds
         finalUsage = ev.usage
+      } else if (ev.type === 'aborted') {
+        abortedReason = ev.reason || '任务已被主动中止（/stop）。'
+        break
       } else if (ev.type === 'error') {
         errorMessage = ev.message
       }
+    }
+
+    if (!abortedReason && signal.aborted) {
+      abortedReason = '任务已被主动中止（/stop）。'
     }
 
     const gitAfter = session.mode === 'execute' ? await getGitWorkspaceSummary(project.path) : null
@@ -302,6 +333,28 @@ export async function runPromptTask(
       session.mode === 'execute' && gitAfter && gitAfterSignature !== gitBeforeSignature
         ? formatGitChangeBlock(gitAfter)
         : ''
+
+    if (abortedReason) {
+      log.info('[Router] Agent 任务已被主动中止', { steps: timeline.length })
+      const partial = accumulated.trim()
+      const statusLine = partial ? `${partial}\n\n⏹ **任务已中止**` : '⏹ **任务已中止**'
+      const timelineSummary = formatEventTimeline(timeline, 12)
+      const sections = [headerLine, statusLine, timelineSummary, changeSummary].filter(Boolean)
+      await card.finish(
+        sections.join('\n\n---\n'),
+        formatUsageFooter({
+          provider: session.provider,
+          projectKey: session.projectKey,
+          projectPath: project.path,
+          mode: session.mode,
+          sessionId: latestSessionId,
+          stepCount: timeline.length,
+          traceId: msg.traceId,
+        }),
+        'aborted'
+      )
+      return
+    }
 
     if (errorMessage) {
       log.warn('[Router] Agent 执行中断或失败', { errorMessage, steps: timeline.length })
@@ -369,22 +422,21 @@ export async function runPromptTask(
     await card.finish(`❌ **内部异常**：${message}`, undefined, 'error')
   } finally {
     clearInterval(heartbeatTimer)
-    if (ctx.activeControllers.get(sessionKey) === controller) {
-      ctx.activeControllers.delete(sessionKey)
-    }
   }
 }
 
 export async function runCompactTask(
   ctx: RouterContext,
   sessionKey: string,
-  msg: IncomingFeishuMessage
+  msg: IncomingFeishuMessage,
+  signal: AbortSignal
 ): Promise<void> {
+  if (signal.aborted) return
   const session = ctx.store.getSession(sessionKey)
   if (!session?.externalSessionId) return
 
   const project = await resolveProject(ctx, session.projectKey, msg.messageId)
-  if (!project) return
+  if (!project || signal.aborted) return
 
   const provider = ctx.registry.get(session.provider)
   const card = ctx.feishu.createStreamingCard({
@@ -395,14 +447,16 @@ export async function runCompactTask(
   })
   await card.start('🗜️ 正在生成当前会话的压缩摘要…')
 
-  const controller = new AbortController()
-  ctx.activeControllers.set(sessionKey, controller)
-
   let accumulated = ''
   let finalSummary = ''
   let errorMessage = ''
+  let abortedReason = ''
 
   try {
+    if (signal.aborted) {
+      await card.finish('⏹ **压缩已中止**', undefined, 'aborted')
+      return
+    }
     for await (const ev of provider.run({
       prompt: COMPACT_PROMPT,
       cwd: project.path,
@@ -411,16 +465,28 @@ export async function runCompactTask(
       model: session.model ?? undefined,
       effort: 'low',
       timeoutMs: ctx.config.agentTimeoutMs,
-      signal: controller.signal,
+      signal,
     })) {
+      if (signal.aborted) {
+        abortedReason = abortedReason || '任务已被主动中止（/stop）。'
+        break
+      }
       if (ev.type === 'delta') {
         accumulated += ev.text
         card.update(accumulated)
       } else if (ev.type === 'done') {
         finalSummary = ev.finalText || accumulated.trim()
+      } else if (ev.type === 'aborted') {
+        abortedReason = ev.reason || '任务已被主动中止（/stop）。'
+        break
       } else if (ev.type === 'error') {
         errorMessage = ev.message
       }
+    }
+
+    if (abortedReason || signal.aborted) {
+      await card.finish('⏹ **压缩已中止**', undefined, 'aborted')
+      return
     }
 
     if (errorMessage || !finalSummary) {
@@ -441,9 +507,5 @@ export async function runCompactTask(
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err)
     await card.finish(`❌ 压缩过程中发生异常：${message}`, undefined, 'error')
-  } finally {
-    if (ctx.activeControllers.get(sessionKey) === controller) {
-      ctx.activeControllers.delete(sessionKey)
-    }
   }
 }

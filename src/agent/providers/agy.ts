@@ -1,5 +1,5 @@
 import { execFile, spawn } from 'node:child_process'
-import { createInterface } from 'node:readline'
+import { createInterface, type Interface } from 'node:readline'
 import { promisify } from 'node:util'
 import type { AgyExecuteMode } from '../../config'
 import { logger } from '../../utils/logger'
@@ -171,7 +171,7 @@ function killProcessGroup(pid: number | undefined): void {
     } catch {
       // 进程已退出
     }
-  }, 3000).unref?.()
+  }, 1500).unref?.()
 }
 
 export function buildAgyArgs(
@@ -278,6 +278,7 @@ export class AgyProvider implements AgentProvider {
     let aborted = false
     let timedOut = false
     let stderrText = ''
+    let rl: Interface | undefined
 
     child.stderr.on('data', (chunk: Buffer) => {
       stderrText += chunk.toString('utf-8')
@@ -289,6 +290,8 @@ export class AgyProvider implements AgentProvider {
     const onAbort = () => {
       aborted = true
       killProcessGroup(child.pid)
+      rl?.close()
+      child.stdout.destroy()
     }
 
     if (options.signal?.aborted) {
@@ -302,6 +305,8 @@ export class AgyProvider implements AgentProvider {
       timeoutHandle = setTimeout(() => {
         timedOut = true
         killProcessGroup(child.pid)
+        rl?.close()
+        child.stdout.destroy()
       }, options.timeoutMs + 5000)
     }
 
@@ -317,26 +322,40 @@ export class AgyProvider implements AgentProvider {
     let accumulatedText = ''
 
     try {
-      const rl = createInterface({ input: child.stdout, crlfDelay: Infinity })
-      for await (const line of rl) {
-        const events = parseAgyStreamLine(line)
-        for (const ev of events) {
-          if (ev.type === 'delta') {
-            accumulatedText += ev.text
-          } else if (ev.type === 'done') {
-            sawDone = true
-          } else if (ev.type === 'error') {
-            sawError = true
+      rl = createInterface({ input: child.stdout, crlfDelay: Infinity })
+      if (aborted) {
+        rl.close()
+        child.stdout.destroy()
+      } else {
+        for await (const line of rl) {
+          if (aborted) break
+          const events = parseAgyStreamLine(line)
+          for (const ev of events) {
+            if (aborted) break
+            if (ev.type === 'delta') {
+              accumulatedText += ev.text
+            } else if (ev.type === 'done') {
+              sawDone = true
+            } else if (ev.type === 'error') {
+              sawError = true
+            }
+            yield ev
           }
-          yield ev
         }
+      }
+
+      if (aborted) {
+        await Promise.race([
+          exitPromise.catch(() => undefined),
+          new Promise<void>((resolve) => setTimeout(resolve, 500)),
+        ])
+        yield { type: 'aborted', reason: '任务已被主动中止（/stop）。' }
+        return
       }
 
       const { code, signal } = await exitPromise
 
-      if (aborted) {
-        yield { type: 'error', message: '任务已被主动中止（/stop）。' }
-      } else if (timedOut) {
+      if (timedOut) {
         yield {
           type: 'error',
           message: `任务执行超时（超过 ${Math.ceil((options.timeoutMs ?? 0) / 1000)} 秒）。`,
@@ -352,9 +371,14 @@ export class AgyProvider implements AgentProvider {
       }
     } catch (err) {
       killProcessGroup(child.pid)
-      const message = err instanceof Error ? err.message : String(err)
-      yield { type: 'error', message: `启动 agy 失败：${message}` }
+      if (aborted) {
+        yield { type: 'aborted', reason: '任务已被主动中止（/stop）。' }
+      } else {
+        const message = err instanceof Error ? err.message : String(err)
+        yield { type: 'error', message: `启动 agy 失败：${message}` }
+      }
     } finally {
+      rl?.close()
       if (timeoutHandle) clearTimeout(timeoutHandle)
       options.signal?.removeEventListener('abort', onAbort)
     }

@@ -3,8 +3,9 @@ import { type Logger, logger } from '../utils/logger'
 
 const CONTENT_ELEMENT_ID = 'content_md'
 const MAX_CARD_TEXT_BYTES = 22_000
-const STREAM_THROTTLE_MS = 300
-const PATCH_THROTTLE_MS = 1_100
+const STREAM_THROTTLE_MS = 100
+const PATCH_THROTTLE_MS = 700
+const MIN_TIMER_DELAY_MS = 20
 
 export type CardFinishStatus = 'success' | 'error' | 'aborted'
 
@@ -47,7 +48,8 @@ export function truncateByBytes(
   text: string,
   maxBytes: number
 ): { head: string; overflow: string } {
-  if (Buffer.byteLength(text, 'utf8') <= maxBytes) {
+  // 任意 UTF-16 字符转为 UTF-8 最多占用 3 字节/code unit（代理对 2 个 unit 最多 4 字节），可安全跳过全文测长
+  if (text.length * 3 <= maxBytes || Buffer.byteLength(text, 'utf8') <= maxBytes) {
     return { head: text, overflow: '' }
   }
 
@@ -88,21 +90,29 @@ function assertLarkOk(resp: { code?: number; msg?: string } | undefined, action:
   }
 }
 
-function buildCardJson(
+export function buildCardJson(
   title: string,
   content: string,
   streaming: boolean,
   template?: string
 ): Record<string, unknown> {
+  const config: Record<string, unknown> = {
+    update_multi: true,
+    streaming_mode: streaming,
+    summary: {
+      content: title,
+    },
+  }
+  if (streaming) {
+    config.streaming_config = {
+      print_frequency_ms: { default: 30, android: 30, ios: 30, pc: 30 },
+      print_step: { default: 4, android: 4, ios: 4, pc: 4 },
+      print_strategy: 'fast',
+    }
+  }
   return {
     schema: '2.0',
-    config: {
-      update_multi: true,
-      streaming_mode: streaming,
-      summary: {
-        content: title,
-      },
-    },
+    config,
     header: {
       title: {
         tag: 'plain_text',
@@ -152,7 +162,8 @@ export class StreamingCardSession {
   private lastFlushedText = ''
   private lastFlushAt = 0
   private flushTimer: ReturnType<typeof setTimeout> | null = null
-  private flushChain: Promise<void> = Promise.resolve()
+  private activeFlushPromise: Promise<void> | null = null
+  private flushing = false
   private closed = false
 
   constructor(options: StreamingCardOptions) {
@@ -188,7 +199,7 @@ export class StreamingCardSession {
         this.cardId = cardId
         this.mode = 'cardkit'
         await this.sendInteractiveCard(JSON.stringify({ type: 'card', data: { card_id: cardId } }))
-        this.log.debug('[Feishu] CardKit 流式卡片已创建', { cardId })
+        this.log.info('[Feishu] 流式卡片已启动', { mode: this.mode, cardId })
         return
       } catch (err) {
         if (isCardkitPermissionError(err)) {
@@ -209,6 +220,10 @@ export class StreamingCardSession {
       await this.sendInteractiveCard(
         JSON.stringify(buildCardJson(this.title, initialContent, false))
       )
+      this.log.info('[Feishu] 普通卡片已启动（降级 PATCH 模式）', {
+        mode: this.mode,
+        messageId: this.messageId ?? undefined,
+      })
     } catch (err) {
       this.log.error('[Feishu] 普通卡片发送也失败，降级为纯文本回复兜底', { err })
       this.messageId = null
@@ -252,31 +267,68 @@ export class StreamingCardSession {
     const throttleMs = this.mode === 'cardkit' ? STREAM_THROTTLE_MS : PATCH_THROTTLE_MS
     const elapsed = Date.now() - this.lastFlushAt
 
-    if (elapsed >= throttleMs && !this.flushTimer) {
+    if (elapsed >= throttleMs && !this.flushTimer && !this.flushing) {
       this.enqueueFlush()
     } else if (!this.flushTimer) {
-      this.flushTimer = setTimeout(
-        () => {
-          this.flushTimer = null
-          this.enqueueFlush()
-        },
-        Math.max(50, throttleMs - elapsed)
-      )
+      this.scheduleFlush(Math.max(MIN_TIMER_DELAY_MS, throttleMs - elapsed))
     }
   }
 
+  private scheduleFlush(delayMs: number): void {
+    if (this.flushTimer || this.closed) return
+    this.flushTimer = setTimeout(() => {
+      this.flushTimer = null
+      this.enqueueFlush()
+    }, delayMs)
+  }
+
   private enqueueFlush(): void {
+    if (this.flushing || this.closed) return
     const text = this.pendingText
-    if (text === null || text === this.lastFlushedText) return
+    if (text === null || text === this.lastFlushedText) {
+      this.pendingText = null
+      return
+    }
     this.pendingText = null
     this.lastFlushedText = text
     this.lastFlushAt = Date.now()
+    this.flushing = true
 
-    this.flushChain = this.flushChain
-      .then(() => this.pushContent(text))
-      .catch((err) => {
-        this.log.warn('[Feishu] 流式刷新卡片失败', { err, mode: this.mode, cardId: this.cardId })
-      })
+    const throttleMs = this.mode === 'cardkit' ? STREAM_THROTTLE_MS : PATCH_THROTTLE_MS
+    const run = (async () => {
+      let nextText: string | null = text
+      while (nextText !== null && !this.closed) {
+        try {
+          await this.pushContent(nextText)
+        } catch (err) {
+          this.log.warn('[Feishu] 流式刷新卡片失败', { err, mode: this.mode, cardId: this.cardId })
+        }
+        if (this.closed) break
+        const pending = this.pendingText
+        if (pending === null || pending === this.lastFlushedText) {
+          this.pendingText = null
+          nextText = null
+          break
+        }
+        const remaining = throttleMs - (Date.now() - this.lastFlushAt)
+        if (remaining > MIN_TIMER_DELAY_MS) {
+          this.scheduleFlush(remaining)
+          nextText = null
+          break
+        }
+        this.pendingText = null
+        this.lastFlushedText = pending
+        this.lastFlushAt = Date.now()
+        nextText = pending
+      }
+    })().finally(() => {
+      this.flushing = false
+      if (this.activeFlushPromise === run) {
+        this.activeFlushPromise = null
+      }
+    })
+
+    this.activeFlushPromise = run
   }
 
   private async pushContent(content: string, template?: string): Promise<void> {
@@ -344,7 +396,7 @@ export class StreamingCardSession {
 
     let deliveredViaCard = false
     try {
-      await this.flushChain
+      await this.activeFlushPromise
       await this.pushContent(primaryContent, template)
       deliveredViaCard = true
     } catch (err) {

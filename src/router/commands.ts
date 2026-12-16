@@ -18,7 +18,7 @@ export async function handleRouterCommand(
   const [cmdRaw, ...rest] = rawText.split(/\s+/)
   const cmd = (cmdRaw ?? '').toLowerCase()
   const arg = rest.join(' ').trim()
-  const isRunning = ctx.activeControllers.has(session.sessionKey)
+  const isRunning = ctx.isSessionRunning(session.sessionKey)
   const queued = ctx.getQueuedCount(session.sessionKey)
   const isBusy = isRunning || queued > 0
 
@@ -34,20 +34,20 @@ export async function handleRouterCommand(
       await ctx.feishu.replyText(
         msg.messageId,
         [
-          '可用指令：',
-          '/help - 查看帮助',
-          '/status - 查看当前会话与工作区状态',
-          '/diff - 查看当前项目的 Git 修改情况',
-          '/projects - 列出允许操作的本地项目',
+          '可用指令（完整说明见 docs/BRIDGE_GUIDE.md）：',
+          '/help - 查看帮助（快捷词：帮助 / 命令 / 指令）',
+          '/status - 查看当前会话与工作区状态（快捷词：状态）',
+          '/diff - 查看当前项目的 Git 修改情况（快捷词：改动）',
+          '/projects - 列出允许操作的本地项目（快捷词：项目）',
           '/reload - 重新加载 projects.json 项目配置',
           '/use <项目别名> - 切换工作项目（按项目保留历史上下文）',
           '/mode <plan|execute> - 切换只读规划 / 执行模式',
-          '/model [序号|名称|default] - 列出可用模型或切换模型',
+          '/model [序号|名称|default] - 列出可用模型或切换模型（也支持 /models）',
           '/effort [low|medium|high|xhigh|max|default] - 查看或切换推理强度',
           `/provider <名称> - 切换底层 Agent（当前可用：${ctx.registry.listNames().join(', ')}）`,
-          '/new - 清空当前上下文并开启新会话',
+          '/new - 清空当前上下文并开启新会话（快捷词：新会话）',
           '/compact - 压缩当前上下文摘要并开启新会话',
-          '/stop - 中止当前正在执行的任务',
+          '/stop - 中止当前与排队任务（快捷词：停止 / 停 / 取消 / 算了）',
         ].join('\n')
       )
       return
@@ -333,21 +333,21 @@ export async function handleRouterCommand(
     }
 
     case '/stop': {
-      const controller = ctx.activeControllers.get(session.sessionKey)
-      const cleared = ctx.clearPendingQueue(session.sessionKey)
-      if (!controller && cleared === 0) {
+      const { stoppedRunning, droppedQueued } = ctx.cancelSession(
+        session.sessionKey,
+        msg.chatId,
+        msg.chatType
+      )
+      if (stoppedRunning === 0 && droppedQueued === 0) {
         await ctx.feishu.replyText(msg.messageId, '当前没有正在运行或排队的任务。')
         return
       }
-      if (controller) {
-        controller.abort()
-      }
       const msgText =
-        controller && cleared > 0
-          ? `已发送中止信号正在停止当前任务，并已清空 ${cleared} 条排队消息。`
-          : controller
-            ? '已发送中止信号，正在停止当前任务…'
-            : `已清空 ${cleared} 条排队消息。`
+        stoppedRunning > 0 && droppedQueued > 0
+          ? `⏹ 已发送中止信号正在停止当前任务，并已清空 ${droppedQueued} 条排队消息。`
+          : stoppedRunning > 0
+            ? '⏹ 已发送中止信号，正在停止当前任务…'
+            : `⏹ 已清空 ${droppedQueued} 条排队消息。`
       await ctx.feishu.replyText(msg.messageId, msgText)
       return
     }

@@ -14,6 +14,7 @@ export type AgentEvent =
   | { type: 'delta'; text: string }
   | { type: 'tool'; name: string; status: 'running' | 'done'; detail?: string }
   | { type: 'done'; finalText: string; durationSeconds?: number; usage?: AgentUsage }
+  | { type: 'aborted'; reason?: string }
   | { type: 'error'; message: string }
 
 export type AgentRunOptions = {
