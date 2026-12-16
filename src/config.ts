@@ -22,35 +22,19 @@ export type AppConfig = {
   defaultProvider: string
   defaultMode: ExecutionMode
   agySandbox: boolean
-  agyExecuteMode: AgyExecuteMode
   agySkipPermissions: boolean
-  agyBin: string
   agentTimeoutMs: number
   messageMaxAgeMs: number
   dbPath: string
-  projectsConfigPath: string
   lockFilePath: string
   projectsConfig: ProjectsConfig
 }
 
-function parseBoolean(value: string | undefined, fallback: boolean): boolean {
-  if (value === undefined || value.trim() === '') return fallback
-  return ['1', 'true', 'yes', 'on'].includes(value.trim().toLowerCase())
-}
-
-function parsePositiveInt(value: string | undefined, fallback: number): number {
-  if (!value) return fallback
-  const parsed = Number.parseInt(value, 10)
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback
-}
-
-function parseMode(value: string | undefined): ExecutionMode {
-  return value?.trim().toLowerCase() === 'execute' ? 'execute' : 'plan'
-}
-
-function parseAgyExecuteMode(value: string | undefined): AgyExecuteMode {
-  return value?.trim().toLowerCase() === 'accept-edits' ? 'accept-edits' : 'auto'
-}
+const DEFAULT_DB_PATH = './data/bridge.sqlite'
+const DEFAULT_LOCK_FILE_PATH = './data/bridge.lock'
+const DEFAULT_PROJECTS_CONFIG_PATH = './projects.json'
+const DEFAULT_AGENT_TIMEOUT_MS = 600_000
+const DEFAULT_MESSAGE_MAX_AGE_MS = 300_000
 
 export function loadProjectsConfig(filePath: string): ProjectsConfig {
   const absPath = resolve(filePath)
@@ -109,24 +93,18 @@ export function loadConfig(): AppConfig {
       .filter(Boolean)
   )
 
-  const projectsConfigPath = process.env.PROJECTS_CONFIG_PATH?.trim() || './projects.json'
-  const projectsConfig = loadProjectsConfig(projectsConfigPath)
-
   return {
     feishuAppId,
     feishuAppSecret,
     allowedOpenIds,
-    defaultProvider: process.env.DEFAULT_PROVIDER?.trim() || 'agy',
-    defaultMode: parseMode(process.env.DEFAULT_MODE),
-    agySandbox: parseBoolean(process.env.AGY_SANDBOX, true),
-    agyExecuteMode: parseAgyExecuteMode(process.env.AGY_EXECUTE_MODE),
-    agySkipPermissions: parseBoolean(process.env.AGY_SKIP_PERMISSIONS, false),
-    agyBin: process.env.AGY_BIN?.trim() || 'agy',
-    agentTimeoutMs: parsePositiveInt(process.env.AGENT_TIMEOUT_MS, 600_000),
-    messageMaxAgeMs: parsePositiveInt(process.env.MESSAGE_MAX_AGE_MS, 300_000),
-    dbPath: resolve(process.env.DB_PATH?.trim() || './data/bridge.sqlite'),
-    projectsConfigPath: resolve(projectsConfigPath),
-    lockFilePath: resolve(process.env.LOCK_FILE_PATH?.trim() || './data/bridge.lock'),
-    projectsConfig,
+    defaultProvider: 'agy',
+    defaultMode: 'plan',
+    agySandbox: true,
+    agySkipPermissions: false,
+    agentTimeoutMs: DEFAULT_AGENT_TIMEOUT_MS,
+    messageMaxAgeMs: DEFAULT_MESSAGE_MAX_AGE_MS,
+    dbPath: resolve(DEFAULT_DB_PATH),
+    lockFilePath: resolve(DEFAULT_LOCK_FILE_PATH),
+    projectsConfig: loadProjectsConfig(DEFAULT_PROJECTS_CONFIG_PATH),
   }
 }

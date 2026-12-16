@@ -71,13 +71,16 @@ export class MessageRouter {
       const openIdHint = msg.senderOpenId || '（未获取到 open_id）'
       await this.ctx.feishu.replyText(
         msg.messageId,
-        `无权操作本地 Agent。\n你的 open_id 为：${openIdHint}\n请将该 open_id 填入桥接服务 .env 的 ALLOWED_OPEN_IDS 后重启服务。`
+        `无权操作本地 Agent。\n你的 open_id 为：${openIdHint}\n请将该 open_id 填入桥接服务 .env 的 ALLOWED_OPEN_IDS 后重启服务。\n[Trace: ${msg.traceId}]`
       )
       return
     }
 
     if (Date.now() - msg.createTimeMs > this.ctx.config.messageMaxAgeMs) {
-      await this.ctx.feishu.replyText(msg.messageId, '指令已过期，未执行。')
+      await this.ctx.feishu.replyText(
+        msg.messageId,
+        `指令已过期，未执行。\n[Trace: ${msg.traceId}]`
+      )
       return
     }
 
@@ -127,7 +130,7 @@ export class MessageRouter {
             err,
           })
           await this.ctx.feishu
-            .replyText(msg.messageId, `❌ 处理消息时发生异常：${errText}`)
+            .replyText(msg.messageId, `❌ 处理消息时发生异常：${errText}\n[Trace: ${msg.traceId}]`)
             .catch((replyErr) => {
               logger.error('[Router] 异常兜底回复失败', {
                 traceId: msg.traceId,

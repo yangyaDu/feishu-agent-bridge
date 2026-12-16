@@ -1,5 +1,8 @@
 import type * as lark from '@larksuiteoapi/node-sdk'
 import { describe, expect, test } from 'bun:test'
+import { mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { buildAgyArgs, parseAgyStreamLine } from '../src/agent/providers/agy'
 import { AgentRegistry } from '../src/agent/registry'
 import type { AgentEvent, AgentProvider, AgentRunOptions } from '../src/agent/types'
@@ -8,6 +11,12 @@ import { extractFeishuPayload, extractFeishuText } from '../src/feishu/client'
 import { StreamingCardSession, truncateByBytes } from '../src/feishu/streaming-card'
 import { MessageRouter, type BridgeFeishuAdapter, buildSessionKey } from '../src/router'
 import { SessionStore } from '../src/session/store'
+import {
+  formatLocalDateKey,
+  Logger,
+  pruneExpiredLogs,
+  resolveLogFilePath,
+} from '../src/utils/logger'
 
 describe('parseAgyStreamLine', () => {
   test('parses init, delta, tool, and result events', () => {
@@ -144,6 +153,30 @@ describe('truncateByBytes & extractFeishuText', () => {
       text: '看下这张图',
       attachments: [{ type: 'image', fileKey: 'img_in_post' }],
     })
+    expect(
+      extractFeishuPayload(
+        'post',
+        JSON.stringify({
+          content: [
+            [
+              {
+                tag: 'ol',
+                children: [[{ tag: 'text', text: '希望发停止能够停止' }]],
+              },
+            ],
+            [
+              {
+                tag: 'ol',
+                content: [{ tag: 'text', text: '需要清理这些停止的message么' }],
+              },
+            ],
+          ],
+        })
+      )
+    ).toEqual({
+      text: '希望发停止能够停止\n需要清理这些停止的message么',
+      attachments: [],
+    })
   })
 
   test('falls back to plain text messages when card creation fails', async () => {
@@ -272,13 +305,10 @@ describe('MessageRouter', () => {
       defaultProvider: 'mock',
       defaultMode: 'plan',
       agySandbox: true,
-      agyExecuteMode: 'auto',
       agySkipPermissions: false,
-      agyBin: 'agy',
       agentTimeoutMs: 60_000,
       messageMaxAgeMs: 300_000,
       dbPath: ':memory:',
-      projectsConfigPath: './projects.json',
       lockFilePath: './data/test.lock',
       projectsConfig: {
         defaultProjectKey: 'cwd-proj',
@@ -413,5 +443,42 @@ describe('MessageRouter', () => {
     expect(runCalls[0]?.prompt).toContain('img_abc.png')
     expect(runCalls[0]?.addDirs?.length).toBe(1)
     store.close()
+  })
+})
+
+describe('Logger rotation (date + size)', () => {
+  test('rotates log files by date and maxFileBytes and prunes expired logs', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'bridge-log-test-'))
+    try {
+      const todayKey = formatLocalDateKey()
+      const maxBytes = 180
+      const testLogger = new Logger({ level: 'info', logDir: dir, maxFileBytes: maxBytes })
+
+      // 连续写入多条，触发当天按大小切分片
+      testLogger.info('first message payload 11111111111111111111111111111111')
+      testLogger.info('second message payload 2222222222222222222222222222222')
+      testLogger.info('third message payload 33333333333333333333333333333333')
+
+      const files = readdirSync(dir).sort()
+      expect(files).toContain(`bridge-${todayKey}.log`)
+      expect(files).toContain(`bridge-${todayKey}.1.log`)
+      for (const f of files) {
+        expect(statSync(join(dir, f)).size).toBeLessThanOrEqual(maxBytes)
+      }
+
+      // 模拟跨天与过期日志清理
+      expect(resolveLogFilePath(dir, '2026-12-17', maxBytes, 50)).toBe(
+        join(dir, 'bridge-2026-12-17.log')
+      )
+      writeFileSync(join(dir, 'bridge-2026-11-01.log'), '{"msg":"old"}\n')
+      writeFileSync(join(dir, 'bridge-2026-12-15.log'), '{"msg":"recent"}\n')
+      pruneExpiredLogs(dir, new Date('2026-12-16T12:00:00'), 14)
+
+      const remaining = readdirSync(dir)
+      expect(remaining).not.toContain('bridge-2026-11-01.log')
+      expect(remaining).toContain('bridge-2026-12-15.log')
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
   })
 })

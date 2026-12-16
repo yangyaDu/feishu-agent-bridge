@@ -15,9 +15,7 @@ function main(): void {
   const registry = new AgentRegistry()
   registry.register(
     new AgyProvider({
-      bin: config.agyBin,
       sandbox: config.agySandbox,
-      executeMode: config.agyExecuteMode,
       skipPermissions: config.agySkipPermissions,
     })
   )

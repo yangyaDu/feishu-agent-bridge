@@ -61,17 +61,51 @@ type PostElement = {
   text?: string
   href?: string
   image_key?: string
+  content?: unknown
+  children?: unknown
 }
 
 type PostBody = {
   title?: string
-  content?: PostElement[][]
+  content?: unknown[]
 }
 
 const SUPPORTED_MESSAGE_TYPES = new Set(['text', 'post', 'image', 'file'])
 
 function stripMentions(text: string): string {
   return text.replace(/@_user_\d+/g, '').trim()
+}
+
+function collectPostNode(node: unknown, parts: string[], attachments: FeishuAttachment[]): void {
+  if (!node) return
+  if (typeof node === 'string') {
+    parts.push(node)
+    return
+  }
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      collectPostNode(item, parts, attachments)
+    }
+    return
+  }
+  if (typeof node !== 'object') return
+
+  const el = node as PostElement
+  if (el.tag === 'img' && typeof el.image_key === 'string' && el.image_key) {
+    attachments.push({ type: 'image', fileKey: el.image_key })
+    return
+  }
+  if (typeof el.text === 'string') {
+    parts.push(el.text)
+  } else if (el.tag === 'a' && typeof el.href === 'string') {
+    parts.push(el.href)
+  }
+  if (el.content !== undefined) {
+    collectPostNode(el.content, parts, attachments)
+  }
+  if (el.children !== undefined) {
+    collectPostNode(el.children, parts, attachments)
+  }
 }
 
 function extractPostPayload(
@@ -91,18 +125,8 @@ function extractPostPayload(
     lines.push(body.title.trim())
   }
   for (const paragraph of body.content) {
-    if (!Array.isArray(paragraph)) continue
     const parts: string[] = []
-    for (const el of paragraph) {
-      if (!el || typeof el !== 'object') continue
-      if (el.tag === 'img' && typeof el.image_key === 'string' && el.image_key) {
-        attachments.push({ type: 'image', fileKey: el.image_key })
-      } else if (typeof el.text === 'string') {
-        parts.push(el.text)
-      } else if (el.tag === 'a' && typeof el.href === 'string') {
-        parts.push(el.href)
-      }
-    }
+    collectPostNode(paragraph, parts, attachments)
     const line = stripMentions(parts.join(''))
     if (line) {
       lines.push(line)
@@ -235,26 +259,31 @@ export class FeishuBridgeClient {
     if (!msg?.message_id) return
     if (raw.sender?.sender_type && raw.sender.sender_type !== 'user') return
 
+    const eventId = raw.event_id || raw.header?.event_id || msg.message_id
+    const traceId = createTraceId(eventId)
     const messageType = msg.message_type || 'unknown'
-    logger.info('[Feishu] 收到暂不支持或空内容的消息事件', {
+    logger.warn('[Feishu] 收到暂不支持或无法解析内容的消息事件', {
+      traceId,
+      eventId,
       messageId: msg.message_id,
       chatId: msg.chat_id,
       messageType,
+      contentPreview: msg.content?.slice(0, 300),
     })
 
-    if (!SUPPORTED_MESSAGE_TYPES.has(messageType)) {
-      queueMicrotask(() => {
-        this.replyText(
-          msg.message_id!,
-          `暂仅支持文本、富文本、图片或文件消息（当前收到类型：${messageType}）。`
-        ).catch((err) => {
-          logger.warn('[Feishu] 回复不支持消息类型提示失败', {
-            messageId: msg.message_id,
-            err,
-          })
+    const hint = SUPPORTED_MESSAGE_TYPES.has(messageType)
+      ? `收到消息但未能解析出有效文本或附件（消息类型：${messageType}），请改用普通文本重试。\n[Trace: ${traceId}]`
+      : `暂仅支持文本、富文本、图片或文件消息（当前收到类型：${messageType}）。\n[Trace: ${traceId}]`
+
+    queueMicrotask(() => {
+      this.replyText(msg.message_id!, hint).catch((err) => {
+        logger.warn('[Feishu] 回复消息解析失败/不支持提示失败', {
+          traceId,
+          messageId: msg.message_id,
+          err,
         })
       })
-    }
+    })
   }
 
   private parseEvent(raw: RawMessageEvent): IncomingFeishuMessage | null {

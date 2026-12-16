@@ -92,6 +92,7 @@ export class StreamingCardSession {
   private readonly chatId: string
   private readonly replyToMessageId?: string
   private readonly title: string
+  private readonly traceId?: string
   private readonly log: Logger
 
   private cardId: string | null = null
@@ -110,6 +111,7 @@ export class StreamingCardSession {
     this.chatId = options.chatId
     this.replyToMessageId = options.replyToMessageId
     this.title = options.title
+    this.traceId = options.traceId
     this.log = logger.child({ traceId: options.traceId, chatId: options.chatId })
   }
 
@@ -266,10 +268,12 @@ export class StreamingCardSession {
     }
     this.pendingText = null
 
+    const traceSuffix =
+      this.traceId && !footerNote?.includes(this.traceId) ? `\n[Trace: ${this.traceId}]` : ''
     const body = footerNote ? `${finalText}\n\n---\n${footerNote}` : finalText
 
     if (this.mode === 'text') {
-      await this.sendTextChunks(`【${this.title}】\n${body}`)
+      await this.sendTextChunks(`【${this.title}】\n${body}${traceSuffix}`)
       return
     }
 
@@ -311,7 +315,7 @@ export class StreamingCardSession {
     }
 
     if (!deliveredViaCard) {
-      await this.sendTextChunks(`【${this.title}】\n${body}`)
+      await this.sendTextChunks(`【${this.title}】\n${body}${traceSuffix}`)
       return
     }
 
