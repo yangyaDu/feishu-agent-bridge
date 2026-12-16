@@ -1,5 +1,5 @@
 import type * as lark from '@larksuiteoapi/node-sdk'
-import { logger, type Logger } from '../utils/logger'
+import { type Logger, logger } from '../utils/logger'
 
 const CONTENT_ELEMENT_ID = 'content_md'
 const MAX_CARD_TEXT_BYTES = 22_000

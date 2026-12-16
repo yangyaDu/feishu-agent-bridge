@@ -1,6 +1,6 @@
-import * as lark from '@larksuiteoapi/node-sdk'
 import { mkdirSync } from 'node:fs'
 import { basename, extname, resolve } from 'node:path'
+import * as lark from '@larksuiteoapi/node-sdk'
 import { createTraceId, logger } from '../utils/logger'
 import { StreamingCardSession } from './streaming-card'
 

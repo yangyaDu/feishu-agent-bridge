@@ -6,41 +6,25 @@
   "scripts": {
     "dev": "bun --watch src/index.ts",
     "start": "bun run src/index.ts",
-    "start:prod": "bunx dotenvx run -f .env.prod -- bun run src/index.ts",
-    "deploy:local": "bash scripts/deploy.sh",
-    "docker:up": "docker compose -f docker/docker-compose.yml up -d --build",
-    "docker:down": "docker compose -f docker/docker-compose.yml down",
-    "docker:logs": "docker compose -f docker/docker-compose.yml logs -f",
     "typecheck": "bunx tsc --noEmit",
     "test": "bun test",
-    "lint": "bunx eslint .",
-    "lint:fix": "bunx eslint . --fix",
-    "format": "bunx prettier --write .",
-    "format:check": "bunx prettier --check .",
+    "lint": "bunx biome check .",
+    "lint:fix": "bunx biome check --write .",
     "prepare": "husky || true"
   },
   "lint-staged": {
-    "*.{ts,tsx,js,mjs,cjs}": [
-      "eslint --fix",
-      "prettier --write"
-    ],
-    "*.{json,md,yml,yaml}": [
-      "prettier --write"
+    "*.{ts,tsx,js,mjs,cjs,json}": [
+      "biome check --write --no-errors-on-unmatched"
     ]
   },
   "dependencies": {
     "@larksuiteoapi/node-sdk": "^1.59.0"
   },
   "devDependencies": {
-    "@dotenvx/dotenvx": "^2.38.2",
-    "@eslint/js": "^10.0.1",
+    "@biomejs/biome": "^2.6.11",
     "@types/bun": "latest",
-    "eslint": "^10.16.0",
-    "eslint-config-prettier": "^10.1.9",
     "husky": "^9.1.7",
     "lint-staged": "^17.6.3",
-    "prettier": "^3.10.1",
-    "typescript": "^5.8.0",
-    "typescript-eslint": "^8.74.0"
+    "typescript": "^5.8.0"
   }
 }

@@ -276,7 +276,7 @@ export async function runCompactTask(
   msg: IncomingFeishuMessage
 ): Promise<void> {
   const session = ctx.store.getSession(sessionKey)
-  if (!session || !session.externalSessionId) return
+  if (!session?.externalSessionId) return
 
   const project = await resolveProject(ctx, session.projectKey, msg.messageId)
   if (!project) return

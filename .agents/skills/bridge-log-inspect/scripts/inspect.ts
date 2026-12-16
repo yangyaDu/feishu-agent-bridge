@@ -110,7 +110,7 @@ function readJsonlLogs(logPath: string): LogEntry[] {
     const raw = readFileSync(file, 'utf-8')
     for (const line of raw.split('\n')) {
       const trimmed = line.trim()
-      if (!trimmed || !trimmed.startsWith('{')) continue
+      if (!trimmed.startsWith('{')) continue
       try {
         const parsed = JSON.parse(trimmed) as LogEntry
         if (parsed && typeof parsed.msg === 'string') {

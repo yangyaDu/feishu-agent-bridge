@@ -69,7 +69,7 @@ function summarizeToolDetail(params?: Record<string, unknown>): string | undefin
  */
 export function parseAgyStreamLine(line: string): AgentEvent[] {
   const trimmed = line.trim()
-  if (!trimmed || !trimmed.startsWith('{')) return []
+  if (!trimmed.startsWith('{')) return []
 
   let raw: RawAgyEvent
   try {

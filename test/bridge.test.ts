@@ -1,15 +1,15 @@
-import type * as lark from '@larksuiteoapi/node-sdk'
 import { describe, expect, test } from 'bun:test'
 import { mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import type * as lark from '@larksuiteoapi/node-sdk'
 import { buildAgyArgs, parseAgyStreamLine } from '../src/agent/providers/agy'
 import { AgentRegistry } from '../src/agent/registry'
 import type { AgentEvent, AgentProvider, AgentRunOptions } from '../src/agent/types'
 import type { AppConfig } from '../src/config'
 import { extractFeishuPayload, extractFeishuText } from '../src/feishu/client'
 import { StreamingCardSession, truncateByBytes } from '../src/feishu/streaming-card'
-import { MessageRouter, type BridgeFeishuAdapter, buildSessionKey } from '../src/router'
+import { type BridgeFeishuAdapter, buildSessionKey, MessageRouter } from '../src/router'
 import { SessionStore } from '../src/session/store'
 import {
   formatLocalDateKey,
@@ -313,7 +313,7 @@ describe('MessageRouter', () => {
       projectsConfig: {
         defaultProjectKey: 'cwd-proj',
         projects: new Map([
-          ['cwd-proj', { key: 'cwd-proj', path: process.cwd(), description: 'current' }],
+          ['cwd-proj', { key: 'cwd-proj', path: tmpdir(), description: 'temp workspace' }],
         ]),
       },
     }
