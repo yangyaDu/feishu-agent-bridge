@@ -28,6 +28,11 @@ export type AgentRunOptions = {
   signal?: AbortSignal
 }
 
+export type AgentModelInfo = {
+  id: string
+  label: string
+}
+
 /**
  * 极简 Agent Provider 接口：只负责消息中转与流式事件归一化，
  * 不介入底层 Agent 自身的 Tool Loop 与 Prompt 编排。
@@ -35,4 +40,5 @@ export type AgentRunOptions = {
 export type AgentProvider = {
   readonly name: string
   run(options: AgentRunOptions): AsyncIterable<AgentEvent>
+  listModels?(): Promise<AgentModelInfo[]>
 }

@@ -3,7 +3,7 @@ import { mkdtempSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type * as lark from '@larksuiteoapi/node-sdk'
-import { buildAgyArgs, parseAgyStreamLine } from '../src/agent/providers/agy'
+import { buildAgyArgs, parseAgyModelsOutput, parseAgyStreamLine } from '../src/agent/providers/agy'
 import { AgentRegistry } from '../src/agent/registry'
 import type { AgentEvent, AgentProvider, AgentRunOptions } from '../src/agent/types'
 import type { AppConfig } from '../src/config'
@@ -104,6 +104,15 @@ describe('parseAgyStreamLine', () => {
       'auto',
       '--dangerously-skip-permissions',
       '--sandbox',
+    ])
+
+    expect(
+      parseAgyModelsOutput(
+        'gemini-4-neon-low\tGemini 4 Neon (Low)\nclaude-sonnet-5-5-medium       Claude Sonnet 5.5 (Medium)\n'
+      )
+    ).toEqual([
+      { id: 'gemini-4-neon-low', label: 'Gemini 4 Neon (Low)' },
+      { id: 'claude-sonnet-5-5-medium', label: 'Claude Sonnet 5.5 (Medium)' },
     ])
   })
 })
@@ -362,6 +371,12 @@ describe('MessageRouter', () => {
 
     const mockProvider: AgentProvider = {
       name: 'mock',
+      async listModels() {
+        return [
+          { id: 'gemini-4-neon-low', label: 'Gemini 4 Neon (Low)' },
+          { id: 'claude-sonnet-5-5-medium', label: 'Claude Sonnet 5.5 (Medium)' },
+        ]
+      },
       async *run(options: AgentRunOptions): AsyncIterable<AgentEvent> {
         runCalls.push(options)
         yield { type: 'session', sessionId: 'ext-session-1' }
@@ -771,6 +786,12 @@ describe('MessageRouter', () => {
 
     const mockProvider: AgentProvider = {
       name: 'mock',
+      async listModels() {
+        return [
+          { id: 'gemini-4-neon-low', label: 'Gemini 4 Neon (Low)' },
+          { id: 'claude-sonnet-5-5-medium', label: 'Claude Sonnet 5.5 (Medium)' },
+        ]
+      },
       async *run(options: AgentRunOptions): AsyncIterable<AgentEvent> {
         runCalls.push(options)
         yield { type: 'done', finalText: 'ok' }
@@ -869,6 +890,12 @@ describe('MessageRouter', () => {
 
     const mockProvider: AgentProvider = {
       name: 'mock',
+      async listModels() {
+        return [
+          { id: 'gemini-4-neon-low', label: 'Gemini 4 Neon (Low)' },
+          { id: 'claude-sonnet-5-5-medium', label: 'Claude Sonnet 5.5 (Medium)' },
+        ]
+      },
       async *run(options: AgentRunOptions): AsyncIterable<AgentEvent> {
         runCalls.push(options)
         yield { type: 'session', sessionId: 'ext-s3' }
@@ -931,6 +958,20 @@ describe('MessageRouter', () => {
       debounceMs: { text: 0, attachment: 0, maxWait: 0 },
     })
 
+    // 非法以 / 开头的模型名应被拒绝
+    await router.handleMessage({
+      eventId: 'm0',
+      traceId: 'tm0',
+      messageId: 'mm0',
+      chatId: 'cm1',
+      chatType: 'p2p',
+      senderOpenId: 'ou_allowed',
+      text: '/model /effort',
+      createTimeMs: Date.now(),
+    })
+    expect(replies[0]).toContain('无效的模型名称')
+
+    // 按编号切换模型
     await router.handleMessage({
       eventId: 'm1',
       traceId: 'tm1',
@@ -938,7 +979,7 @@ describe('MessageRouter', () => {
       chatId: 'cm1',
       chatType: 'p2p',
       senderOpenId: 'ou_allowed',
-      text: '/model gemini-2.5-flash',
+      text: '/model 2',
       createTimeMs: Date.now(),
     })
     await router.handleMessage({
@@ -951,8 +992,8 @@ describe('MessageRouter', () => {
       text: '/effort high',
       createTimeMs: Date.now(),
     })
-    expect(replies[0]).toContain('gemini-2.5-flash')
-    expect(replies[1]).toContain('high')
+    expect(replies[1]).toContain('claude-sonnet-5-5-medium')
+    expect(replies[2]).toContain('high')
 
     await router.handleMessage({
       eventId: 'm3',
@@ -965,7 +1006,7 @@ describe('MessageRouter', () => {
       createTimeMs: Date.now(),
     })
     await waitUntil(() => cardFinishes.length >= 1)
-    expect(runCalls[0]?.model).toBe('gemini-2.5-flash')
+    expect(runCalls[0]?.model).toBe('claude-sonnet-5-5-medium')
     expect(runCalls[0]?.effort).toBe('high')
     expect(cardFooters[0]).toContain('Tokens: 89.2k (in 85.0k / out 1.2k / think 3.0k)')
     expect(cardFinishes[0]).toContain('上下文较长')

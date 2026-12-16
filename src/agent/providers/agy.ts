@@ -1,7 +1,27 @@
-import { spawn } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { createInterface } from 'node:readline'
+import { promisify } from 'node:util'
 import type { AgyExecuteMode } from '../../config'
-import type { AgentEvent, AgentProvider, AgentRunOptions } from '../types'
+import { logger } from '../../utils/logger'
+import type { AgentEvent, AgentModelInfo, AgentProvider, AgentRunOptions } from '../types'
+
+const execFileAsync = promisify(execFile)
+const MODELS_CACHE_TTL_MS = 5 * 60 * 1000
+const MODEL_LINE_PATTERN = /^([a-zA-Z0-9][a-zA-Z0-9._-]*)(?:\t+|\s{2,})(.+)$/
+
+export function parseAgyModelsOutput(raw: string): AgentModelInfo[] {
+  const models: AgentModelInfo[] = []
+  for (const segment of raw.split(/\r?\n/)) {
+    // 清理 spinner 使用的 \r 覆盖片段
+    const lastPart = segment.split('\r').pop()?.trim() ?? ''
+    if (!lastPart || lastPart.startsWith('Fetching')) continue
+    const match = MODEL_LINE_PATTERN.exec(lastPart)
+    if (match) {
+      models.push({ id: match[1]!, label: match[2]!.trim() })
+    }
+  }
+  return models
+}
 
 export type AgyProviderConfig = {
   bin?: string
@@ -207,12 +227,38 @@ export class AgyProvider implements AgentProvider {
   private readonly sandbox: boolean
   private readonly executeMode: AgyExecuteMode
   private readonly skipPermissions: boolean
+  private modelsCache: { items: AgentModelInfo[]; fetchedAt: number } | null = null
 
   constructor(config: AgyProviderConfig = {}) {
     this.bin = config.bin ?? 'agy'
     this.sandbox = config.sandbox ?? true
     this.executeMode = config.executeMode ?? 'auto'
     this.skipPermissions = config.skipPermissions ?? false
+  }
+
+  async listModels(): Promise<AgentModelInfo[]> {
+    const now = Date.now()
+    if (this.modelsCache && now - this.modelsCache.fetchedAt < MODELS_CACHE_TTL_MS) {
+      return this.modelsCache.items
+    }
+    try {
+      const { stdout } = await execFileAsync(this.bin, ['models'], {
+        timeout: 10_000,
+        maxBuffer: 256 * 1024,
+      })
+      const items = parseAgyModelsOutput(stdout)
+      if (items.length > 0) {
+        this.modelsCache = { items, fetchedAt: now }
+      } else {
+        logger.warn('[Agy] agy models 未解析出任何模型', {
+          stdoutPreview: stdout.slice(0, 300),
+        })
+      }
+      return items
+    } catch (err) {
+      logger.warn('[Agy] 执行 agy models 失败', { err })
+      return this.modelsCache?.items ?? []
+    }
   }
 
   async *run(options: AgentRunOptions): AsyncIterable<AgentEvent> {
