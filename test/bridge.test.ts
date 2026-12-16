@@ -80,7 +80,13 @@ describe('parseAgyStreamLine', () => {
 
     expect(
       buildAgyArgs(
-        { prompt: 'fix', mode: 'execute', addDirs: ['/tmp/attachments'] },
+        {
+          prompt: 'fix',
+          mode: 'execute',
+          model: 'gemini-2.5-flash',
+          effort: 'low',
+          addDirs: ['/tmp/attachments'],
+        },
         { sandbox: true, executeMode: 'auto', skipPermissions: true }
       )
     ).toEqual([
@@ -88,6 +94,10 @@ describe('parseAgyStreamLine', () => {
       'fix',
       '--output-format',
       'stream-json',
+      '--model',
+      'gemini-2.5-flash',
+      '--effort',
+      'low',
       '--add-dir',
       '/tmp/attachments',
       '--mode',
@@ -99,10 +109,21 @@ describe('parseAgyStreamLine', () => {
 })
 
 describe('truncateByBytes & extractFeishuText', () => {
-  test('truncates multi-byte utf8 strings safely', () => {
+  test('truncates multi-byte utf8 strings safely without splitting emoji or code fences', () => {
     const { head, overflow } = truncateByBytes('你好世界hello', 6)
-    expect(new TextEncoder().encode(head).length).toBeLessThanOrEqual(6)
+    expect(Buffer.byteLength(head, 'utf8')).toBeLessThanOrEqual(6)
     expect(head + overflow).toBe('你好世界hello')
+
+    // emoji（UTF-16 代理对，4 字节）在字节边界恰好卡一半时不能产生孤立代理项
+    const emojiSplit = truncateByBytes('ab🚀cd', 4)
+    expect(emojiSplit.head).toBe('ab')
+    expect(emojiSplit.overflow).toBe('🚀cd')
+
+    // 代码块跨页截断时自动闭合与续开围栏
+    const fenced = '```ts\nconst a = 1\nconst b = 2\nconst c = 3\n```'
+    const fenceSplit = truncateByBytes(fenced, 28)
+    expect(fenceSplit.head.endsWith('\n```')).toBe(true)
+    expect(fenceSplit.overflow.startsWith('```ts\n')).toBe(true)
   })
 
   test('strips @mention placeholders from feishu text and parses post messages', () => {
@@ -220,6 +241,80 @@ describe('truncateByBytes & extractFeishuText', () => {
     expect(sentTexts[0]).toContain('正在处理…')
     expect(sentTexts[1]).toContain('最终回复结果')
   })
+
+  test('remembers cardkit permission denial across sessions on the same client', async () => {
+    let createCalls = 0
+    const mockClient = {
+      cardkit: {
+        v1: {
+          card: {
+            create: async () => {
+              createCalls += 1
+              return { code: 99991672, msg: 'no permission' }
+            },
+          },
+        },
+      },
+      im: {
+        v1: {
+          message: {
+            create: async () => ({ code: 0, data: { message_id: 'om_patch_1' } }),
+          },
+        },
+      },
+    } as unknown as lark.Client
+
+    const card1 = new StreamingCardSession({ client: mockClient, chatId: 'oc_1', title: 't1' })
+    await card1.start('hi')
+    const card2 = new StreamingCardSession({ client: mockClient, chatId: 'oc_1', title: 't2' })
+    await card2.start('hi2')
+
+    expect(createCalls).toBe(1)
+  })
+
+  test('closes cardkit streaming_mode via settings without header and updates status color via card.update', async () => {
+    const captured: {
+      settings?: Record<string, unknown>
+      updateCardJson?: { header?: { template?: string } }
+    } = {}
+
+    const mockClient = {
+      cardkit: {
+        v1: {
+          card: {
+            create: async () => ({ code: 0, data: { card_id: 'card_ok' } }),
+            settings: async (req: { data: { settings: string } }) => {
+              captured.settings = JSON.parse(req.data.settings) as Record<string, unknown>
+              return { code: 0 }
+            },
+            update: async (req: { data: { card: { data: string } } }) => {
+              captured.updateCardJson = JSON.parse(req.data.card.data) as {
+                header?: { template?: string }
+              }
+              return { code: 0 }
+            },
+          },
+          cardElement: {
+            content: async () => ({ code: 0 }),
+          },
+        },
+      },
+      im: {
+        v1: {
+          message: {
+            create: async () => ({ code: 0, data: { message_id: 'om_card_1' } }),
+          },
+        },
+      },
+    } as unknown as lark.Client
+
+    const card = new StreamingCardSession({ client: mockClient, chatId: 'oc_2', title: 'agy' })
+    await card.start('init')
+    await card.finish('done', 'footer', 'aborted')
+
+    expect(captured.settings).toEqual({ config: { streaming_mode: false } })
+    expect(captured.updateCardJson?.header?.template).toBe('orange')
+  })
 })
 
 describe('SessionStore', () => {
@@ -241,6 +336,14 @@ describe('SessionStore', () => {
     expect(afterSwitch?.projectKey).toBe('projB')
     expect(afterSwitch?.externalSessionId).toBeNull()
     expect(afterSwitch?.turnCount).toBe(0)
+
+    // 切回 projA 应自动恢复之前保留的底层会话与轮次
+    const restored = store.setProject('p2p:chat1', 'projA')
+    expect(restored.hasSession).toBe(true)
+    expect(restored.restoredTurns).toBe(1)
+    const backToA = store.getSession('p2p:chat1')
+    expect(backToA?.externalSessionId).toBe('ext-1')
+    expect(backToA?.turnCount).toBe(1)
 
     expect(store.markEventProcessed('evt-1')).toBe(true)
     expect(store.markEventProcessed('evt-1')).toBe(false)
@@ -284,6 +387,9 @@ describe('MessageRouter', () => {
       async downloadAttachment(_messageId, attachment, targetDir) {
         return `${targetDir}/${attachment.fileName ?? `${attachment.fileKey}.png`}`
       },
+      async getMessageSummary(messageId) {
+        return messageId === 'm_parent' ? '上次我们讨论了登录接口超时问题' : null
+      },
       createStreamingCard() {
         return {
           async start() {},
@@ -318,8 +424,14 @@ describe('MessageRouter', () => {
       },
     }
 
-    const router = new MessageRouter({ config, store, registry, feishu })
-    return { store, replies, cardUpdates, cardFinishes, cardFooters, runCalls, router }
+    const router = new MessageRouter({
+      config,
+      store,
+      registry,
+      feishu,
+      debounceMs: { text: 0, attachment: 0, maxWait: 0 },
+    })
+    return { store, registry, replies, cardUpdates, cardFinishes, cardFooters, runCalls, router }
   }
 
   test('rejects unauthorized sender with open_id hint and drops stale messages', async () => {
@@ -378,7 +490,7 @@ describe('MessageRouter', () => {
     expect(
       cardUpdates.some((text) => text.includes('执行过程') && text.includes('view_file'))
     ).toBe(true)
-    expect(cardFinishes[0]).toContain('工作目录')
+    expect(cardFinishes[0]).toContain('cwd-proj')
     expect(cardFinishes[0]).toContain('收到:帮我看下代码')
     expect(cardFinishes[0]).not.toContain('执行过程')
     expect(cardFooters[0]).toContain('步骤: 1 步')
@@ -426,7 +538,7 @@ describe('MessageRouter', () => {
   })
 
   test('downloads attachments and passes addDirs into provider.run', async () => {
-    const { router, cardFinishes, runCalls, store } = createHarness()
+    const { router, registry, cardFinishes, runCalls, store } = createHarness()
     await router.handleMessage({
       eventId: 'e20',
       traceId: 't20',
@@ -442,6 +554,484 @@ describe('MessageRouter', () => {
     await waitUntil(() => cardFinishes.length >= 1)
     expect(runCalls[0]?.prompt).toContain('img_abc.png')
     expect(runCalls[0]?.addDirs?.length).toBe(1)
+    expect(runCalls[0]?.addDirs?.[0]).toContain('t20')
+
+    // 部分附件下载失败时，应向用户显式提示失败项，同时不阻塞成功附件与文本
+    let callIdx = 0
+    const partialFeishu: BridgeFeishuAdapter = {
+      async replyText() {},
+      async downloadAttachment(_messageId, attachment, targetDir) {
+        callIdx += 1
+        if (callIdx === 2) {
+          throw new Error('403 forbidden')
+        }
+        return `${targetDir}/${attachment.fileKey}.png`
+      },
+      createStreamingCard() {
+        return {
+          async start() {},
+          update() {},
+          async finish(finalText: string) {
+            cardFinishes.push(finalText)
+          },
+        }
+      },
+    }
+    const partialRouter = new MessageRouter({
+      config: {
+        feishuAppId: 'cli_test',
+        feishuAppSecret: 'sec_test',
+        allowedOpenIds: new Set(['ou_allowed']),
+        defaultProvider: 'mock',
+        defaultMode: 'plan',
+        agySandbox: true,
+        agySkipPermissions: false,
+        agentTimeoutMs: 60_000,
+        messageMaxAgeMs: 300_000,
+        dbPath: ':memory:',
+        lockFilePath: './data/test.lock',
+        projectsConfig: {
+          defaultProjectKey: 'cwd-proj',
+          projects: new Map([
+            ['cwd-proj', { key: 'cwd-proj', path: tmpdir(), description: 'tmp' }],
+          ]),
+        },
+      },
+      store,
+      registry,
+      feishu: partialFeishu,
+      debounceMs: { text: 0, attachment: 0, maxWait: 0 },
+    })
+
+    await partialRouter.handleMessage({
+      eventId: 'e21',
+      traceId: 't21',
+      messageId: 'm21',
+      chatId: 'c1',
+      chatType: 'p2p',
+      senderOpenId: 'ou_allowed',
+      text: '对比这两张图',
+      attachments: [
+        { type: 'image', fileKey: 'ok_img' },
+        { type: 'image', fileKey: 'bad_img' },
+      ],
+      createTimeMs: Date.now(),
+    })
+    await waitUntil(() => cardFinishes.length >= 2)
+    expect(cardFinishes[1]).toContain('部分附件下载失败')
+    expect(cardFinishes[1]).toContain('bad_img')
+    store.close()
+  })
+
+  test('replies with queue hint, handles shortcut "停止", and clears queued tasks', async () => {
+    const store = new SessionStore(':memory:')
+    const replies: string[] = []
+    const executedPrompts: string[] = []
+    let releaseFirst!: () => void
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve
+    })
+
+    const slowProvider: AgentProvider = {
+      name: 'mock',
+      async *run(options: AgentRunOptions): AsyncIterable<AgentEvent> {
+        executedPrompts.push(options.prompt)
+        if (options.prompt === 'first') {
+          await new Promise<void>((resolve) => {
+            const onAbort = () => resolve()
+            options.signal?.addEventListener('abort', onAbort, { once: true })
+            void firstGate.then(resolve)
+          })
+          if (options.signal?.aborted) {
+            yield { type: 'error', message: '任务已被主动中止（/stop）。' }
+            return
+          }
+        }
+        yield { type: 'done', finalText: `done:${options.prompt}` }
+      },
+    }
+
+    const registry = new AgentRegistry()
+    registry.register(slowProvider)
+
+    const feishu: BridgeFeishuAdapter = {
+      async replyText(_messageId, text) {
+        replies.push(text)
+      },
+      createStreamingCard() {
+        return {
+          async start() {},
+          update() {},
+          async finish() {},
+        }
+      },
+    }
+
+    const config: AppConfig = {
+      feishuAppId: 'cli_test',
+      feishuAppSecret: 'sec_test',
+      allowedOpenIds: new Set(['ou_allowed']),
+      defaultProvider: 'mock',
+      defaultMode: 'plan',
+      agySandbox: true,
+      agySkipPermissions: false,
+      agentTimeoutMs: 60_000,
+      messageMaxAgeMs: 300_000,
+      dbPath: ':memory:',
+      lockFilePath: './data/test.lock',
+      projectsConfig: {
+        defaultProjectKey: 'cwd-proj',
+        projects: new Map([['cwd-proj', { key: 'cwd-proj', path: tmpdir(), description: 'tmp' }]]),
+      },
+    }
+
+    const router = new MessageRouter({
+      config,
+      store,
+      registry,
+      feishu,
+      debounceMs: { text: 0, attachment: 0, maxWait: 0 },
+    })
+
+    // 第 1 条开始执行
+    await router.handleMessage({
+      eventId: 'q1',
+      traceId: 'tq1',
+      messageId: 'mq1',
+      chatId: 'cq1',
+      chatType: 'p2p',
+      senderOpenId: 'ou_allowed',
+      text: 'first',
+      createTimeMs: Date.now(),
+    })
+    await waitUntil(() => executedPrompts.length === 1)
+
+    // 第 2、3 条入队，应收到排队提示与合并提示
+    await router.handleMessage({
+      eventId: 'q2',
+      traceId: 'tq2',
+      messageId: 'mq2',
+      chatId: 'cq1',
+      chatType: 'p2p',
+      senderOpenId: 'ou_allowed',
+      text: 'second',
+      createTimeMs: Date.now(),
+    })
+    await router.handleMessage({
+      eventId: 'q3',
+      traceId: 'tq3',
+      messageId: 'mq3',
+      chatId: 'cq1',
+      chatType: 'p2p',
+      senderOpenId: 'ou_allowed',
+      text: 'third',
+      createTimeMs: Date.now(),
+    })
+    await waitUntil(() => replies.length >= 2)
+    expect(replies[0]).toContain('前面还有 1 条任务')
+    expect(replies[1]).toContain('已合并到当前排队任务（共 2 条')
+
+    // 快捷词「状态」应立即回复，不进队列
+    await router.handleMessage({
+      eventId: 'q4',
+      traceId: 'tq4',
+      messageId: 'mq4',
+      chatId: 'cq1',
+      chatType: 'p2p',
+      senderOpenId: 'ou_allowed',
+      text: '状态',
+      createTimeMs: Date.now(),
+    })
+    expect(replies.some((r) => r.includes('执行中（排队 1 条）'))).toBe(true)
+
+    // 快捷词「停止」应中止当前任务并清空合并后的排队消息
+    await router.handleMessage({
+      eventId: 'q5',
+      traceId: 'tq5',
+      messageId: 'mq5',
+      chatId: 'cq1',
+      chatType: 'p2p',
+      senderOpenId: 'ou_allowed',
+      text: '停止',
+      createTimeMs: Date.now(),
+    })
+    releaseFirst()
+    await new Promise((r) => setTimeout(r, 30))
+
+    expect(replies.some((r) => r.includes('清空 1 条排队消息'))).toBe(true)
+    expect(executedPrompts).toEqual(['first'])
+    store.close()
+  })
+
+  test('debounces consecutive image + text into a single provider.run call', async () => {
+    const store = new SessionStore(':memory:')
+    const runCalls: AgentRunOptions[] = []
+    const downloadMsgIds: string[] = []
+    const cardFinishes: string[] = []
+
+    const mockProvider: AgentProvider = {
+      name: 'mock',
+      async *run(options: AgentRunOptions): AsyncIterable<AgentEvent> {
+        runCalls.push(options)
+        yield { type: 'done', finalText: 'ok' }
+      },
+    }
+
+    const registry = new AgentRegistry()
+    registry.register(mockProvider)
+
+    const feishu: BridgeFeishuAdapter = {
+      async replyText() {},
+      async downloadAttachment(messageId, attachment, targetDir) {
+        downloadMsgIds.push(messageId)
+        return `${targetDir}/${attachment.fileKey}.png`
+      },
+      async getMessageSummary(messageId) {
+        return messageId === 'm_quoted' ? '被引用的原消息内容' : null
+      },
+      createStreamingCard() {
+        return {
+          async start() {},
+          update() {},
+          async finish(finalText: string) {
+            cardFinishes.push(finalText)
+          },
+        }
+      },
+    }
+
+    const config: AppConfig = {
+      feishuAppId: 'cli_test',
+      feishuAppSecret: 'sec_test',
+      allowedOpenIds: new Set(['ou_allowed']),
+      defaultProvider: 'mock',
+      defaultMode: 'plan',
+      agySandbox: true,
+      agySkipPermissions: false,
+      agentTimeoutMs: 60_000,
+      messageMaxAgeMs: 300_000,
+      dbPath: ':memory:',
+      lockFilePath: './data/test.lock',
+      projectsConfig: {
+        defaultProjectKey: 'cwd-proj',
+        projects: new Map([['cwd-proj', { key: 'cwd-proj', path: tmpdir(), description: 'tmp' }]]),
+      },
+    }
+
+    const router = new MessageRouter({
+      config,
+      store,
+      registry,
+      feishu,
+      debounceMs: { text: 30, attachment: 60, maxWait: 120 },
+    })
+
+    // 先发截图（带引用 parentId），20ms 后补发文字说明（不带 parentId）
+    await router.handleMessage({
+      eventId: 'd1',
+      traceId: 'td1',
+      messageId: 'm_img',
+      chatId: 'cd1',
+      chatType: 'p2p',
+      parentId: 'm_quoted',
+      senderOpenId: 'ou_allowed',
+      text: '',
+      attachments: [{ type: 'image', fileKey: 'img_debounce' }],
+      createTimeMs: Date.now(),
+    })
+    await new Promise((r) => setTimeout(r, 20))
+    await router.handleMessage({
+      eventId: 'd2',
+      traceId: 'td2',
+      messageId: 'm_txt',
+      chatId: 'cd1',
+      chatType: 'p2p',
+      senderOpenId: 'ou_allowed',
+      text: '帮我分析这个报错',
+      createTimeMs: Date.now(),
+    })
+
+    await waitUntil(() => cardFinishes.length >= 1)
+    expect(runCalls.length).toBe(1)
+    expect(runCalls[0]?.prompt).toContain('被引用的原消息内容')
+    expect(runCalls[0]?.prompt).toContain('帮我分析这个报错')
+    expect(runCalls[0]?.prompt).toContain('img_debounce.png')
+    expect(downloadMsgIds).toEqual(['m_img'])
+    store.close()
+  })
+
+  test('supports /model, /effort, low-effort /compact, and token breakdown + bloat hint', async () => {
+    const store = new SessionStore(':memory:')
+    const replies: string[] = []
+    const cardFinishes: string[] = []
+    const cardFooters: Array<string | undefined> = []
+    const runCalls: AgentRunOptions[] = []
+
+    const mockProvider: AgentProvider = {
+      name: 'mock',
+      async *run(options: AgentRunOptions): AsyncIterable<AgentEvent> {
+        runCalls.push(options)
+        yield { type: 'session', sessionId: 'ext-s3' }
+        yield {
+          type: 'done',
+          finalText: 'ok',
+          durationSeconds: 1.5,
+          usage: {
+            inputTokens: 85_000,
+            outputTokens: 1_200,
+            thinkingTokens: 3_000,
+            totalTokens: 89_200,
+          },
+        }
+      },
+    }
+
+    const registry = new AgentRegistry()
+    registry.register(mockProvider)
+
+    const feishu: BridgeFeishuAdapter = {
+      async replyText(_messageId, text) {
+        replies.push(text)
+      },
+      createStreamingCard() {
+        return {
+          async start() {},
+          update() {},
+          async finish(finalText: string, footerNote?: string) {
+            cardFinishes.push(finalText)
+            cardFooters.push(footerNote)
+          },
+        }
+      },
+    }
+
+    const config: AppConfig = {
+      feishuAppId: 'cli_test',
+      feishuAppSecret: 'sec_test',
+      allowedOpenIds: new Set(['ou_allowed']),
+      defaultProvider: 'mock',
+      defaultMode: 'plan',
+      agySandbox: true,
+      agySkipPermissions: false,
+      agentTimeoutMs: 60_000,
+      messageMaxAgeMs: 300_000,
+      dbPath: ':memory:',
+      lockFilePath: './data/test.lock',
+      projectsConfig: {
+        defaultProjectKey: 'cwd-proj',
+        projects: new Map([['cwd-proj', { key: 'cwd-proj', path: tmpdir(), description: 'tmp' }]]),
+      },
+    }
+
+    const router = new MessageRouter({
+      config,
+      store,
+      registry,
+      feishu,
+      debounceMs: { text: 0, attachment: 0, maxWait: 0 },
+    })
+
+    await router.handleMessage({
+      eventId: 'm1',
+      traceId: 'tm1',
+      messageId: 'mm1',
+      chatId: 'cm1',
+      chatType: 'p2p',
+      senderOpenId: 'ou_allowed',
+      text: '/model gemini-2.5-flash',
+      createTimeMs: Date.now(),
+    })
+    await router.handleMessage({
+      eventId: 'm2',
+      traceId: 'tm2',
+      messageId: 'mm2',
+      chatId: 'cm1',
+      chatType: 'p2p',
+      senderOpenId: 'ou_allowed',
+      text: '/effort high',
+      createTimeMs: Date.now(),
+    })
+    expect(replies[0]).toContain('gemini-2.5-flash')
+    expect(replies[1]).toContain('high')
+
+    await router.handleMessage({
+      eventId: 'm3',
+      traceId: 'tm3',
+      messageId: 'mm3',
+      chatId: 'cm1',
+      chatType: 'p2p',
+      senderOpenId: 'ou_allowed',
+      text: '帮我查个问题',
+      createTimeMs: Date.now(),
+    })
+    await waitUntil(() => cardFinishes.length >= 1)
+    expect(runCalls[0]?.model).toBe('gemini-2.5-flash')
+    expect(runCalls[0]?.effort).toBe('high')
+    expect(cardFooters[0]).toContain('Tokens: 89.2k (in 85.0k / out 1.2k / think 3.0k)')
+    expect(cardFinishes[0]).toContain('上下文较长')
+
+    await router.handleMessage({
+      eventId: 'm4',
+      traceId: 'tm4',
+      messageId: 'mm4',
+      chatId: 'cm1',
+      chatType: 'p2p',
+      senderOpenId: 'ou_allowed',
+      text: '/compact',
+      createTimeMs: Date.now(),
+    })
+    await waitUntil(() => cardFinishes.length >= 2)
+    expect(runCalls[1]?.effort).toBe('low')
+    store.close()
+  })
+
+  test('injects parentId quoted message context and enforces allowlist on unsupported types', async () => {
+    const { router, replies, cardFinishes, runCalls, store } = createHarness()
+
+    // 非白名单用户发不支持的消息类型，也必须先走白名单拦截
+    await router.handleMessage({
+      eventId: 'u1',
+      traceId: 'tu1',
+      messageId: 'mu1',
+      chatId: 'cu1',
+      chatType: 'p2p',
+      senderOpenId: 'ou_stranger',
+      text: '',
+      unsupportedType: 'audio',
+      createTimeMs: Date.now(),
+    })
+    expect(replies[0]).toContain('ou_stranger')
+
+    // 白名单用户发不支持类型，提示暂不支持
+    await router.handleMessage({
+      eventId: 'u2',
+      traceId: 'tu2',
+      messageId: 'mu2',
+      chatId: 'cu1',
+      chatType: 'p2p',
+      senderOpenId: 'ou_allowed',
+      text: '',
+      unsupportedType: 'audio',
+      createTimeMs: Date.now(),
+    })
+    expect(replies[1]).toContain('audio')
+
+    // 带 parentId 引用回复时，自动拉取原消息并注入 prompt
+    await router.handleMessage({
+      eventId: 'u3',
+      traceId: 'tu3',
+      messageId: 'mu3',
+      chatId: 'cu1',
+      chatType: 'p2p',
+      parentId: 'm_parent',
+      senderOpenId: 'ou_allowed',
+      text: '把这里改成重试 3 次',
+      createTimeMs: Date.now(),
+    })
+    await waitUntil(() => cardFinishes.length >= 1)
+    expect(runCalls[0]?.prompt).toContain('【引用的历史消息】')
+    expect(runCalls[0]?.prompt).toContain('登录接口超时问题')
+    expect(runCalls[0]?.prompt).toContain('把这里改成重试 3 次')
     store.close()
   })
 })

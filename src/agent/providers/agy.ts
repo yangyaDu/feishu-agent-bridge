@@ -155,13 +155,24 @@ function killProcessGroup(pid: number | undefined): void {
 }
 
 export function buildAgyArgs(
-  options: Pick<AgentRunOptions, 'prompt' | 'sessionId' | 'mode' | 'timeoutMs' | 'addDirs'>,
+  options: Pick<
+    AgentRunOptions,
+    'prompt' | 'sessionId' | 'mode' | 'model' | 'effort' | 'timeoutMs' | 'addDirs'
+  >,
   config: { sandbox: boolean; executeMode: AgyExecuteMode; skipPermissions: boolean }
 ): string[] {
   const args = ['-p', options.prompt, '--output-format', 'stream-json']
 
   if (options.sessionId) {
     args.push('--conversation', options.sessionId)
+  }
+
+  if (options.model) {
+    args.push('--model', options.model)
+  }
+
+  if (options.effort) {
+    args.push('--effort', options.effort)
   }
 
   if (options.addDirs) {

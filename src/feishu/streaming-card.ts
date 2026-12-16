@@ -6,8 +6,42 @@ const MAX_CARD_TEXT_BYTES = 22_000
 const STREAM_THROTTLE_MS = 300
 const PATCH_THROTTLE_MS = 1_100
 
+export type CardFinishStatus = 'success' | 'error' | 'aborted'
+
+const STATUS_TEMPLATE_MAP: Record<CardFinishStatus, string> = {
+  success: 'green',
+  error: 'red',
+  aborted: 'orange',
+}
+
+// 仅记住明确的无权限错误，避免每次对话都重复发起注定失败的 cardkit.card.create 请求
+const cardkitDisabledClients = new WeakSet<object>()
+
+function isCardkitPermissionError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err)
+  return msg.includes('99991672') || msg.toLowerCase().includes('permission')
+}
+
+function balanceCodeFence(head: string, overflow: string): { head: string; overflow: string } {
+  if (!overflow) return { head, overflow }
+  const fenceMatches = Array.from(head.matchAll(/^```([^\n`]*)/gm))
+  if (fenceMatches.length % 2 === 1) {
+    const lastFence = fenceMatches[fenceMatches.length - 1]
+    const lang = lastFence?.[1]?.trim() ?? ''
+    const reopen = lang ? `\`\`\`${lang}\n` : '```\n'
+    return {
+      head: `${head.trimEnd()}\n\`\`\``,
+      overflow: `${reopen}${overflow.replace(/^\n+/, '')}`,
+    }
+  }
+  return { head, overflow }
+}
+
 /**
- * 按 UTF-8 字节上限安全截断文本，避免触发飞书卡片 30KB 体积上限。
+ * 按 UTF-8 字节上限安全截断文本：
+ * - 避免劈断 UTF-16 代理对（emoji）；
+ * - 优先在换行边界断行；
+ * - 若截断点位于 Markdown 代码块内部，自动闭合并在续发段重新打开围栏。
  */
 export function truncateByBytes(
   text: string,
@@ -28,10 +62,24 @@ export function truncateByBytes(
     }
   }
 
-  return {
-    head: text.slice(0, low),
-    overflow: text.slice(low),
+  // 避免将 UTF-16 高代理项（emoji 前半段）单独留在末尾
+  if (low > 0 && low < text.length) {
+    const code = text.charCodeAt(low - 1)
+    if (code >= 0xd800 && code <= 0xdbff) {
+      low -= 1
+    }
   }
+
+  // 尽量退到最近的换行符，避免把单行代码或句子从中间劈开
+  if (low > 0 && low < text.length) {
+    const minSearchIdx = Math.floor(low * 0.6)
+    const lastNewline = text.lastIndexOf('\n', low - 1)
+    if (lastNewline >= minSearchIdx) {
+      low = lastNewline + 1
+    }
+  }
+
+  return balanceCodeFence(text.slice(0, low), text.slice(low))
 }
 
 function assertLarkOk(resp: { code?: number; msg?: string } | undefined, action: string): void {
@@ -43,7 +91,8 @@ function assertLarkOk(resp: { code?: number; msg?: string } | undefined, action:
 function buildCardJson(
   title: string,
   content: string,
-  streaming: boolean
+  streaming: boolean,
+  template?: string
 ): Record<string, unknown> {
   return {
     schema: '2.0',
@@ -59,7 +108,7 @@ function buildCardJson(
         tag: 'plain_text',
         content: title,
       },
-      template: streaming ? 'blue' : 'wathet',
+      template: template ?? (streaming ? 'blue' : 'wathet'),
     },
     body: {
       elements: [
@@ -84,7 +133,7 @@ export type StreamingCardOptions = {
 /**
  * 飞书流式卡片会话：
  * - 优先使用 CardKit JSON 2.0 streaming_mode 实现原生打字机效果；
- * - 若未开通 cardkit:card:write 权限，自动降级为普通卡片 PATCH 更新；
+ * - 若未开通 cardkit:card:write 权限，自动降级并记忆为普通卡片 PATCH 更新；
  * - 若普通卡片发送或更新也失败，自动降级为纯文本消息兜底，保证事事有回应。
  */
 export class StreamingCardSession {
@@ -117,34 +166,42 @@ export class StreamingCardSession {
 
   async start(initialContent: string): Promise<void> {
     this.lastFlushedText = initialContent
-    try {
-      const cardData = buildCardJson(this.title, initialContent, true)
-      const created = await this.client.cardkit.v1.card.create({
-        data: {
-          type: 'card_json',
-          data: JSON.stringify(cardData),
-        },
-      })
-      assertLarkOk(created, 'cardkit.card.create')
 
-      const cardId = created.data?.card_id
-      if (!cardId) {
-        throw new Error(
-          `cardkit.card.create 未返回 card_id (code=${created.code}, msg=${created.msg})`
+    if (!cardkitDisabledClients.has(this.client)) {
+      try {
+        const cardData = buildCardJson(this.title, initialContent, true)
+        const created = await this.client.cardkit.v1.card.create({
+          data: {
+            type: 'card_json',
+            data: JSON.stringify(cardData),
+          },
+        })
+        assertLarkOk(created, 'cardkit.card.create')
+
+        const cardId = created.data?.card_id
+        if (!cardId) {
+          throw new Error(
+            `cardkit.card.create 未返回 card_id (code=${created.code}, msg=${created.msg})`
+          )
+        }
+
+        this.cardId = cardId
+        this.mode = 'cardkit'
+        await this.sendInteractiveCard(JSON.stringify({ type: 'card', data: { card_id: cardId } }))
+        this.log.debug('[Feishu] CardKit 流式卡片已创建', { cardId })
+        return
+      } catch (err) {
+        if (isCardkitPermissionError(err)) {
+          cardkitDisabledClients.add(this.client)
+        }
+        this.log.warn(
+          '[Feishu] CardKit 流式卡片创建失败，将自动降级为普通卡片 PATCH（请检查是否开通 cardkit:card:write 权限）',
+          { err }
         )
+        this.cardId = null
+        this.mode = 'patch'
       }
-
-      this.cardId = cardId
-      this.mode = 'cardkit'
-      await this.sendInteractiveCard(JSON.stringify({ type: 'card', data: { card_id: cardId } }))
-      this.log.debug('[Feishu] CardKit 流式卡片已创建', { cardId })
-      return
-    } catch (err) {
-      this.log.warn(
-        '[Feishu] CardKit 流式卡片创建失败，将自动降级为普通卡片 PATCH（请检查是否开通 cardkit:card:write 权限）',
-        { err }
-      )
-      this.cardId = null
+    } else {
       this.mode = 'patch'
     }
 
@@ -222,7 +279,7 @@ export class StreamingCardSession {
       })
   }
 
-  private async pushContent(content: string): Promise<void> {
+  private async pushContent(content: string, template?: string): Promise<void> {
     if (this.mode === 'cardkit' && this.cardId) {
       this.sequence += 1
       const resp = await this.client.cardkit.v1.cardElement.content({
@@ -244,7 +301,7 @@ export class StreamingCardSession {
       const resp = await this.client.im.v1.message.patch({
         path: { message_id: this.messageId },
         data: {
-          content: JSON.stringify(buildCardJson(this.title, content, false)),
+          content: JSON.stringify(buildCardJson(this.title, content, false, template)),
         },
       })
       assertLarkOk(resp, 'im.message.patch')
@@ -255,10 +312,14 @@ export class StreamingCardSession {
   }
 
   /**
-   * 结束流式输出：刷新最终文本、关闭 streaming_mode，并把超出 30KB 预算的剩余内容分段补发。
+   * 结束流式输出：刷新最终文本、更新状态色并关闭 streaming_mode，把超长部分分段补发。
    * 若卡片更新失败或处于纯文本兜底模式，直接以文本消息送达最终内容。
    */
-  async finish(finalText: string, footerNote?: string): Promise<void> {
+  async finish(
+    finalText: string,
+    footerNote?: string,
+    status: CardFinishStatus = 'success'
+  ): Promise<void> {
     if (this.closed) return
     this.closed = true
 
@@ -277,13 +338,14 @@ export class StreamingCardSession {
       return
     }
 
+    const template = STATUS_TEMPLATE_MAP[status]
     const { head, overflow } = truncateByBytes(body, MAX_CARD_TEXT_BYTES)
     const primaryContent = overflow ? `${head}\n\n---\n*（剩余内容已续发在下方消息中）*` : head
 
     let deliveredViaCard = false
     try {
       await this.flushChain
-      await this.pushContent(primaryContent)
+      await this.pushContent(primaryContent, template)
       deliveredViaCard = true
     } catch (err) {
       this.log.warn('[Feishu] 写入最终卡片内容失败，将降级为纯文本消息补发', {
@@ -310,6 +372,26 @@ export class StreamingCardSession {
           assertLarkOk(resp, 'cardkit.card.settings')
         } catch (err) {
           this.log.warn('[Feishu] 关闭流式模式失败', { err, cardId: this.cardId })
+        }
+
+        if (deliveredViaCard && this.client.cardkit.v1.card.update) {
+          try {
+            this.sequence += 1
+            const updateResp = await this.client.cardkit.v1.card.update({
+              path: { card_id: this.cardId },
+              data: {
+                card: {
+                  type: 'card_json',
+                  data: JSON.stringify(buildCardJson(this.title, primaryContent, false, template)),
+                },
+                sequence: this.sequence,
+                uuid: crypto.randomUUID(),
+              },
+            })
+            assertLarkOk(updateResp, 'cardkit.card.update')
+          } catch (err) {
+            this.log.warn('[Feishu] 更新卡片结束态颜色失败', { err, cardId: this.cardId })
+          }
         }
       }
     }

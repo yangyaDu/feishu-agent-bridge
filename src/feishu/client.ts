@@ -8,6 +8,7 @@ export type FeishuAttachment = {
   type: 'image' | 'file'
   fileKey: string
   fileName?: string
+  sourceMessageId?: string
 }
 
 export type IncomingFeishuMessage = {
@@ -17,9 +18,11 @@ export type IncomingFeishuMessage = {
   chatId: string
   chatType: 'p2p' | 'group' | string
   rootId?: string
+  parentId?: string
   senderOpenId: string
   text: string
   attachments?: FeishuAttachment[]
+  unsupportedType?: string
   createTimeMs: number
 }
 
@@ -42,6 +45,7 @@ type RawMessageSender = {
 type RawMessageBody = {
   message_id?: string
   root_id?: string
+  parent_id?: string
   chat_id?: string
   chat_type?: string
   message_type?: string
@@ -222,10 +226,7 @@ export class FeishuBridgeClient {
         // 严格保证回调立刻返回（远小于飞书 3 秒超时限制），重逻辑异步派发
         const event = raw as RawMessageEvent
         const parsed = this.parseEvent(event)
-        if (!parsed) {
-          this.handleIgnoredEvent(event)
-          return
-        }
+        if (!parsed) return
 
         logger.info('[Feishu] 收到消息事件', {
           traceId: parsed.traceId,
@@ -235,6 +236,7 @@ export class FeishuBridgeClient {
           chatType: parsed.chatType,
           senderOpenId: parsed.senderOpenId,
           attachments: parsed.attachments?.length ?? 0,
+          unsupportedType: parsed.unsupportedType,
         })
 
         queueMicrotask(() => {
@@ -254,38 +256,6 @@ export class FeishuBridgeClient {
     logger.info('[Feishu] WebSocket 长连接已启动，等待接收消息...')
   }
 
-  private handleIgnoredEvent(raw: RawMessageEvent): void {
-    const msg = raw?.message
-    if (!msg?.message_id) return
-    if (raw.sender?.sender_type && raw.sender.sender_type !== 'user') return
-
-    const eventId = raw.event_id || raw.header?.event_id || msg.message_id
-    const traceId = createTraceId(eventId)
-    const messageType = msg.message_type || 'unknown'
-    logger.warn('[Feishu] 收到暂不支持或无法解析内容的消息事件', {
-      traceId,
-      eventId,
-      messageId: msg.message_id,
-      chatId: msg.chat_id,
-      messageType,
-      contentPreview: msg.content?.slice(0, 300),
-    })
-
-    const hint = SUPPORTED_MESSAGE_TYPES.has(messageType)
-      ? `收到消息但未能解析出有效文本或附件（消息类型：${messageType}），请改用普通文本重试。\n[Trace: ${traceId}]`
-      : `暂仅支持文本、富文本、图片或文件消息（当前收到类型：${messageType}）。\n[Trace: ${traceId}]`
-
-    queueMicrotask(() => {
-      this.replyText(msg.message_id!, hint).catch((err) => {
-        logger.warn('[Feishu] 回复消息解析失败/不支持提示失败', {
-          traceId,
-          messageId: msg.message_id,
-          err,
-        })
-      })
-    })
-  }
-
   private parseEvent(raw: RawMessageEvent): IncomingFeishuMessage | null {
     const msg = raw?.message
     if (!msg?.message_id || !msg?.chat_id) return null
@@ -293,13 +263,36 @@ export class FeishuBridgeClient {
     // 忽略机器人自身或其他应用发出的消息，防止死循环
     if (raw.sender?.sender_type && raw.sender.sender_type !== 'user') return null
 
-    const payload = extractFeishuPayload(msg.message_type, msg.content)
-    if (!payload) return null
-
     const eventId = raw.event_id || raw.header?.event_id || msg.message_id
     const traceId = createTraceId(eventId)
     const senderOpenId = raw.sender?.sender_id?.open_id || ''
     const createTimeMs = Number.parseInt(msg.create_time ?? '0', 10) || Date.now()
+    const payload = extractFeishuPayload(msg.message_type, msg.content)
+
+    if (!payload) {
+      const messageType = msg.message_type || 'unknown'
+      logger.warn('[Feishu] 收到暂不支持或无法解析内容的消息事件', {
+        traceId,
+        eventId,
+        messageId: msg.message_id,
+        chatId: msg.chat_id,
+        messageType,
+        contentPreview: msg.content?.slice(0, 300),
+      })
+      return {
+        traceId,
+        eventId,
+        messageId: msg.message_id,
+        chatId: msg.chat_id,
+        chatType: msg.chat_type || 'p2p',
+        rootId: msg.root_id || undefined,
+        parentId: msg.parent_id || undefined,
+        senderOpenId,
+        text: '',
+        unsupportedType: messageType,
+        createTimeMs,
+      }
+    }
 
     return {
       traceId,
@@ -308,10 +301,48 @@ export class FeishuBridgeClient {
       chatId: msg.chat_id,
       chatType: msg.chat_type || 'p2p',
       rootId: msg.root_id || undefined,
+      parentId: msg.parent_id || undefined,
       senderOpenId,
       text: payload.text,
       attachments: payload.attachments.length > 0 ? payload.attachments : undefined,
       createTimeMs,
+    }
+  }
+
+  async getMessageSummary(messageId: string): Promise<string | null> {
+    try {
+      const resp = await this.api.im.v1.message.get({
+        path: { message_id: messageId },
+      })
+      const item = resp.data?.items?.[0]
+      if (!item?.msg_type || !item.body?.content) return null
+
+      if (item.msg_type === 'text' || item.msg_type === 'post') {
+        const payload = extractFeishuPayload(item.msg_type, item.body.content)
+        const text = payload?.text.trim()
+        return text ? text.slice(0, 800) : null
+      }
+
+      if (item.msg_type === 'interactive') {
+        const card = JSON.parse(item.body.content) as {
+          header?: { title?: { content?: string } }
+          body?: { elements?: Array<{ content?: string; text?: { content?: string } }> }
+          elements?: Array<{ content?: string; text?: { content?: string } }>
+        }
+        const parts: string[] = []
+        if (card.header?.title?.content) parts.push(card.header.title.content)
+        for (const el of card.body?.elements ?? card.elements ?? []) {
+          if (typeof el.content === 'string') parts.push(el.content)
+          else if (typeof el.text?.content === 'string') parts.push(el.text.content)
+        }
+        const text = parts.join('\n').trim()
+        return text ? text.slice(0, 800) : null
+      }
+
+      return null
+    } catch (err) {
+      logger.debug('[Feishu] 拉取引用消息失败（忽略并降级）', { messageId, err })
+      return null
     }
   }
 

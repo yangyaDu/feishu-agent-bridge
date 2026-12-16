@@ -1,5 +1,7 @@
 import type { ExecutionMode } from '../config'
 
+export type AgentEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max'
+
 export type AgentUsage = {
   inputTokens?: number
   outputTokens?: number
@@ -20,6 +22,8 @@ export type AgentRunOptions = {
   addDirs?: string[]
   sessionId?: string
   mode: ExecutionMode
+  model?: string
+  effort?: AgentEffort
   timeoutMs?: number
   signal?: AbortSignal
 }

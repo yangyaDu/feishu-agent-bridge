@@ -1,8 +1,12 @@
 import { existsSync } from 'node:fs'
+import type { AgentEffort } from '../agent/types'
+import { reloadProjectsConfig } from '../config'
 import type { IncomingFeishuMessage } from '../feishu/client'
 import type { SessionRecord } from '../session/store'
 import { formatGitChangeBlock, getGitWorkspaceSummary } from '../utils/git'
 import type { RouterContext } from './index'
+
+const VALID_EFFORTS = new Set<AgentEffort>(['low', 'medium', 'high', 'xhigh', 'max'])
 
 export async function handleRouterCommand(
   ctx: RouterContext,
@@ -14,6 +18,8 @@ export async function handleRouterCommand(
   const cmd = (cmdRaw ?? '').toLowerCase()
   const arg = rest.join(' ').trim()
   const isRunning = ctx.activeControllers.has(session.sessionKey)
+  const queued = ctx.getQueuedCount(session.sessionKey)
+  const isBusy = isRunning || queued > 0
 
   switch (cmd) {
     case '/help': {
@@ -25,8 +31,11 @@ export async function handleRouterCommand(
           '/status - 查看当前会话与工作区状态',
           '/diff - 查看当前项目的 Git 修改情况',
           '/projects - 列出允许操作的本地项目',
-          '/use <项目别名> - 切换工作项目（自动开启新会话）',
+          '/reload - 重新加载 projects.json 项目配置',
+          '/use <项目别名> - 切换工作项目（按项目保留历史上下文）',
           '/mode <plan|execute> - 切换只读规划 / 执行模式',
+          '/model [名称|default] - 查看或切换模型',
+          '/effort [low|medium|high|xhigh|max|default] - 查看或切换推理强度',
           `/provider <名称> - 切换底层 Agent（当前可用：${ctx.registry.listNames().join(', ')}）`,
           '/new - 清空当前上下文并开启新会话',
           '/compact - 压缩当前上下文摘要并开启新会话',
@@ -38,7 +47,6 @@ export async function handleRouterCommand(
 
     case '/status': {
       const project = ctx.config.projectsConfig.projects.get(session.projectKey)
-      const queued = ctx.queuedTasksCount.get(session.sessionKey) ?? 0
       await ctx.feishu.replyText(
         msg.messageId,
         [
@@ -46,6 +54,7 @@ export async function handleRouterCommand(
           `引擎：${session.provider}`,
           `项目：${session.projectKey} (${project?.path ?? '未知路径'})`,
           `模式：${session.mode}`,
+          `模型：${session.model ?? '默认'} | 推理强度：${session.effort ?? '默认'}`,
           `底层会话：${session.externalSessionId ?? '未建立'}`,
           `累计轮次：${session.turnCount}`,
           `待注入压缩摘要：${session.pendingSummary ? '有' : '无'}`,
@@ -75,12 +84,27 @@ export async function handleRouterCommand(
     }
 
     case '/projects': {
+      reloadProjectsConfig(ctx.config)
       const lines = Array.from(ctx.config.projectsConfig.projects.values()).map((proj) => {
         const mark = proj.key === session.projectKey ? '（当前）' : ''
         const desc = proj.description ? ` - ${proj.description}` : ''
         return `• ${proj.key}${mark}: ${proj.path}${desc}`
       })
       await ctx.feishu.replyText(msg.messageId, `可选项目列表：\n${lines.join('\n')}`)
+      return
+    }
+
+    case '/reload': {
+      const ok = reloadProjectsConfig(ctx.config)
+      if (!ok) {
+        await ctx.feishu.replyText(
+          msg.messageId,
+          '重载 projects.json 失败，已保留原配置（请检查 JSON 格式）。'
+        )
+        return
+      }
+      const keys = Array.from(ctx.config.projectsConfig.projects.keys()).join(', ')
+      await ctx.feishu.replyText(msg.messageId, `已重新加载 projects.json，当前可用项目：${keys}`)
       return
     }
 
@@ -92,7 +116,11 @@ export async function handleRouterCommand(
         )
         return
       }
-      const target = ctx.config.projectsConfig.projects.get(arg)
+      let target = ctx.config.projectsConfig.projects.get(arg)
+      if (!target) {
+        reloadProjectsConfig(ctx.config)
+        target = ctx.config.projectsConfig.projects.get(arg)
+      }
       if (!target) {
         await ctx.feishu.replyText(
           msg.messageId,
@@ -100,17 +128,20 @@ export async function handleRouterCommand(
         )
         return
       }
-      if (isRunning) {
+      if (isBusy) {
         await ctx.feishu.replyText(
           msg.messageId,
-          '当前会话有任务正在执行，请先发送 /stop 中止后再切换项目。'
+          '当前会话有任务正在执行或排队中，请先发送 /stop（或「停止」）中止后再切换项目。'
         )
         return
       }
-      ctx.store.setProject(session.sessionKey, target.key)
+      const { hasSession, restoredTurns } = ctx.store.setProject(session.sessionKey, target.key)
+      const hint = hasSession
+        ? `已恢复该项目历史会话（累计 ${restoredTurns} 轮）。`
+        : '已开启新会话。'
       await ctx.feishu.replyText(
         msg.messageId,
-        `已切换项目为 ${target.key}（${target.path}），并开启新会话。`
+        `已切换项目为 ${target.key}（${target.path}），${hint}`
       )
       return
     }
@@ -122,7 +153,54 @@ export async function handleRouterCommand(
         return
       }
       ctx.store.setMode(session.sessionKey, normalized)
-      await ctx.feishu.replyText(msg.messageId, `已将当前会话模式切换为：${normalized}`)
+      const suffix = isRunning ? '（将在下一轮任务生效）' : ''
+      await ctx.feishu.replyText(msg.messageId, `已将当前会话模式切换为：${normalized}${suffix}`)
+      return
+    }
+
+    case '/model': {
+      if (!arg) {
+        await ctx.feishu.replyText(
+          msg.messageId,
+          `当前模型：${session.model ?? '默认（跟随 agy）'}\n用法：/model <模型名> 或 /model default`
+        )
+        return
+      }
+      const nextModel = arg === 'default' || arg === 'reset' ? null : arg
+      ctx.store.setModel(session.sessionKey, nextModel)
+      const suffix = isRunning ? '（将在下一轮任务生效）' : ''
+      await ctx.feishu.replyText(
+        msg.messageId,
+        `已将当前会话模型切换为：${nextModel ?? '默认（跟随 agy）'}${suffix}`
+      )
+      return
+    }
+
+    case '/effort': {
+      if (!arg) {
+        await ctx.feishu.replyText(
+          msg.messageId,
+          `当前推理强度：${session.effort ?? '默认'}\n用法：/effort <low|medium|high|xhigh|max|default>`
+        )
+        return
+      }
+      const normalized = arg.toLowerCase()
+      if (normalized === 'default' || normalized === 'reset') {
+        ctx.store.setEffort(session.sessionKey, null)
+        const suffix = isRunning ? '（将在下一轮任务生效）' : ''
+        await ctx.feishu.replyText(msg.messageId, `已恢复默认推理强度${suffix}`)
+        return
+      }
+      if (!VALID_EFFORTS.has(normalized as AgentEffort)) {
+        await ctx.feishu.replyText(
+          msg.messageId,
+          '用法：/effort <low|medium|high|xhigh|max|default>'
+        )
+        return
+      }
+      ctx.store.setEffort(session.sessionKey, normalized as AgentEffort)
+      const suffix = isRunning ? '（将在下一轮任务生效）' : ''
+      await ctx.feishu.replyText(msg.messageId, `已将推理强度切换为：${normalized}${suffix}`)
       return
     }
 
@@ -141,23 +219,26 @@ export async function handleRouterCommand(
         )
         return
       }
-      if (isRunning) {
+      if (isBusy) {
         await ctx.feishu.replyText(
           msg.messageId,
-          '当前会话有任务正在执行，请先发送 /stop 中止后再切换引擎。'
+          '当前会话有任务正在执行或排队中，请先发送 /stop（或「停止」）中止后再切换引擎。'
         )
         return
       }
-      ctx.store.setProvider(session.sessionKey, arg)
-      await ctx.feishu.replyText(msg.messageId, `已切换底层引擎为：${arg}（已重置底层会话）。`)
+      const { hasSession, restoredTurns } = ctx.store.setProvider(session.sessionKey, arg)
+      const hint = hasSession
+        ? `（已恢复该引擎历史会话，累计 ${restoredTurns} 轮）`
+        : '（已开启新会话）'
+      await ctx.feishu.replyText(msg.messageId, `已切换底层引擎为：${arg}${hint}。`)
       return
     }
 
     case '/new': {
-      if (isRunning) {
+      if (isBusy) {
         await ctx.feishu.replyText(
           msg.messageId,
-          '当前会话有任务正在执行，请先发送 /stop 中止后再重置会话。'
+          '当前会话有任务正在执行或排队中，请先发送 /stop（或「停止」）中止后再重置会话。'
         )
         return
       }
@@ -168,20 +249,29 @@ export async function handleRouterCommand(
 
     case '/stop': {
       const controller = ctx.activeControllers.get(session.sessionKey)
-      if (!controller) {
-        await ctx.feishu.replyText(msg.messageId, '当前没有正在运行的任务。')
+      const cleared = ctx.clearPendingQueue(session.sessionKey)
+      if (!controller && cleared === 0) {
+        await ctx.feishu.replyText(msg.messageId, '当前没有正在运行或排队的任务。')
         return
       }
-      controller.abort()
-      await ctx.feishu.replyText(msg.messageId, '已发送中止信号，正在停止当前任务…')
+      if (controller) {
+        controller.abort()
+      }
+      const msgText =
+        controller && cleared > 0
+          ? `已发送中止信号正在停止当前任务，并已清空 ${cleared} 条排队消息。`
+          : controller
+            ? '已发送中止信号，正在停止当前任务…'
+            : `已清空 ${cleared} 条排队消息。`
+      await ctx.feishu.replyText(msg.messageId, msgText)
       return
     }
 
     case '/compact': {
-      if (isRunning) {
+      if (isBusy) {
         await ctx.feishu.replyText(
           msg.messageId,
-          '当前会话有任务正在执行，请先等待完成或发送 /stop。'
+          '当前会话有任务正在执行或排队中，请先等待完成或发送 /stop（或「停止」）。'
         )
         return
       }

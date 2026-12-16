@@ -1,5 +1,6 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
+import { logger } from './utils/logger'
 
 export type ExecutionMode = 'plan' | 'execute'
 export type AgyExecuteMode = 'accept-edits' | 'auto'
@@ -32,7 +33,7 @@ export type AppConfig = {
 
 const DEFAULT_DB_PATH = './data/bridge.sqlite'
 const DEFAULT_LOCK_FILE_PATH = './data/bridge.lock'
-const DEFAULT_PROJECTS_CONFIG_PATH = './projects.json'
+export const DEFAULT_PROJECTS_CONFIG_PATH = './projects.json'
 const DEFAULT_AGENT_TIMEOUT_MS = 600_000
 const DEFAULT_MESSAGE_MAX_AGE_MS = 300_000
 
@@ -73,6 +74,19 @@ export function loadProjectsConfig(filePath: string): ProjectsConfig {
   return {
     defaultProjectKey: defaultKey,
     projects,
+  }
+}
+
+export function reloadProjectsConfig(
+  config: AppConfig,
+  filePath: string = DEFAULT_PROJECTS_CONFIG_PATH
+): boolean {
+  try {
+    config.projectsConfig = loadProjectsConfig(filePath)
+    return true
+  } catch (err) {
+    logger.warn('[Config] 重载 projects.json 失败，保留当前配置', { err })
+    return false
   }
 }
 
