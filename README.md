@@ -24,7 +24,7 @@ flowchart LR
     U["飞书（私聊 / 群聊 @机器人）"] <-->|"WebSocket 长连接 & 流式卡片"| B["feishu-agent-bridge<br/>(本地 Bun 进程)"]
     B <-->|"子进程 stream-json"| A["本地 CLI Agent (agy)"]
     A <-->|"读写 & 执行命令"| R["本地白名单代码仓库"]
-    B <-->|"会话状态 / 事件去重"| D[("SQLite (Drizzle)")]
+    B <-->|"会话状态 / 事件去重"| D[("SQLite (bun:sqlite)")]
 ```
 
 1. 你在飞书发送消息，桥接层通过飞书长连接收到事件，校验 `open_id` 白名单并做消息去重。
@@ -86,52 +86,42 @@ bun run dev
 # 生产模式启动
 bun run start
 
-# 多环境切换（使用 dotenvx 加载指定环境文件，如 .env.prod）
-bun run start:prod
+# 或使用 Docker Compose 一键检查并启动
+./scripts/deploy.sh
 ```
 
-> **提示**：当前仓库已完成核心模块（飞书客户端、流式卡片、Agent 适配器、会话存储、配置与日志），主入口 `src/index.ts` 尚待接入编排。
+> **使用手册**：支持的聊天模式、飞书斜杠指令、免斜杠快捷词及排障方式，请查阅 [docs/BRIDGE_GUIDE.md](docs/BRIDGE_GUIDE.md)。
 
 ---
 
 ## 运维与调试
 
-- **日志追踪**：默认同时输出到控制台和 `./data/bridge.log`（JSON Lines 格式，单文件超 10MB 自动轮转）。每条消息会自动分配 `traceId`，排查卡顿或报错时直接按 `traceId` 检索即可。可通过 `LOG_LEVEL=debug` 开启详细日志，或 `LOG_FILE=none` 关闭落盘。
+- **日志追踪**：默认同时输出到控制台和 `./data/logs/bridge-YYYY-MM-DD.log`（JSON Lines 格式，单文件超 10MB 自动分片轮转，默认保留 14 天）。每条消息会自动分配 `traceId`，排查卡顿或报错时可运行 `bun run .agents/skills/bridge-log-inspect/scripts/inspect.ts --trace <traceId>`，或设置 `LOG_LEVEL=debug` 开启详细日志。
 - **防多开保护**：启动时会在 `./data/bridge.lock` 写入 PID 锁文件，防止同一台机器误开多个实例导致飞书长连接消息分流。
-- **数据库**：会话与去重记录存储在 `./data/bridge.sqlite`（由 Drizzle ORM 管理，启动时自动应用 `drizzle/` 迁移）。
+- **数据库**：会话、项目上下文快照与事件去重记录存储在 `./data/bridge.sqlite`（基于 `bun:sqlite` WAL 模式，启动时自动建表与迁移）。
 
 ---
 
 ## 开发命令
 
-| 命令                              | 说明                                  |
-| --------------------------------- | ------------------------------------- |
-| `bun run dev`                     | 开发模式启动                          |
-| `bun run typecheck`               | TypeScript 类型检查                   |
-| `bun run lint` / `lint:fix`       | ESLint 检查与自动修复                 |
-| `bun run format` / `format:check` | Prettier 格式化与校验                 |
-| `bun run db:generate`             | 根据 `src/db/schema.ts` 生成 SQL 迁移 |
-| `bun run db:push`                 | 推送 Schema 到本地 SQLite             |
-| `bun test`                        | 运行测试                              |
+| 命令                        | 说明                                  |
+| --------------------------- | ------------------------------------- |
+| `bun run dev`               | 开发模式启动（监听变更自动重启）      |
+| `bun run start`             | 生产模式启动                          |
+| `bun run typecheck`         | TypeScript 类型检查（`tsc --noEmit`） |
+| `bun run lint` / `lint:fix` | Biome 代码规范与格式化检查 / 自动修复 |
+| `bun test`                  | 运行测试                              |
 
 <details>
 <summary>完整环境变量说明</summary>
 
-| 变量名                 | 说明                                               | 默认值                 |
-| ---------------------- | -------------------------------------------------- | ---------------------- |
-| `FEISHU_APP_ID`        | 飞书应用 App ID（必填）                            | -                      |
-| `FEISHU_APP_SECRET`    | 飞书应用 App Secret（必填）                        | -                      |
-| `ALLOWED_OPEN_IDS`     | 允许触发的用户 `open_id`，逗号分隔                 | `""`                   |
-| `DEFAULT_PROVIDER`     | 默认 Agent 引擎                                    | `agy`                  |
-| `DEFAULT_MODE`         | 默认执行模式（`plan` \| `execute`）                | `plan`                 |
-| `AGY_SANDBOX`          | 是否默认启用 `agy` 沙箱                            | `true`                 |
-| `AGY_BIN`              | `agy` 可执行文件路径                               | `agy`                  |
-| `AGENT_TIMEOUT_MS`     | 单次任务超时时间（毫秒）                           | `600000`               |
-| `MESSAGE_MAX_AGE_MS`   | 历史消息过期丢弃阈值（毫秒）                       | `300000`               |
-| `DB_PATH`              | SQLite 数据库路径                                  | `./data/bridge.sqlite` |
-| `PROJECTS_CONFIG_PATH` | 项目白名单配置路径                                 | `./projects.json`      |
-| `LOCK_FILE_PATH`       | 单实例锁文件路径                                   | `./data/bridge.lock`   |
-| `LOG_LEVEL`            | 日志级别（`debug` \| `info` \| `warn` \| `error`） | `info`                 |
-| `LOG_FILE`             | 日志文件路径（`none` 关闭）                        | `./data/bridge.log`    |
+| 变量名             | 说明                                               | 默认值 |
+| ------------------ | -------------------------------------------------- | ------ |
+| `FEISHU_APP_ID`    | 飞书应用 App ID（必填）                            | -      |
+| `FEISHU_APP_SECRET`| 飞书应用 App Secret（必填）                        | -      |
+| `ALLOWED_OPEN_IDS` | 允许触发的用户 `open_id`，逗号分隔（必填，空则拒绝）| `""`   |
+| `LOG_LEVEL`        | 日志级别（`debug` \| `info` \| `warn` \| `error`） | `info` |
+
+> 其余默认运行参数（如默认引擎 `agy`、默认模式 `plan`、超时 `600000ms`、数据库与锁文件路径等）当前集中定义在 `src/config.ts` 中，仓库白名单通过 `projects.json` 管理。
 
 </details>
